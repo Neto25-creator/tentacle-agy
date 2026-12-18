@@ -1,0 +1,118 @@
+name: Build & Release Tentacle
+
+on:
+  push:
+    tags:
+      - 'v*'
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  build:
+    name: Build (${{ matrix.label }})
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - label: macOS (Apple Silicon)
+            os: macos-latest
+            target: aarch64-apple-darwin
+            bundles: app,dmg
+          - label: macOS (Intel)
+            os: macos-latest
+            target: x86_64-apple-darwin
+            bundles: app,dmg
+          - label: Windows (x64 NSIS)
+            os: windows-latest
+            target: x86_64-pc-windows-msvc
+            bundles: nsis
+
+    runs-on: ${{ matrix.os }}
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: 20
+          cache: npm
+          cache-dependency-path: apps/island-desktop/package-lock.json
+
+      - name: Setup Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: ${{ matrix.target }}
+
+      - name: Rust cache
+        uses: swatinem/rust-cache@v2
+        with:
+          workspaces: apps/island-desktop/src-tauri -> target
+
+      - name: Install frontend dependencies
+        working-directory: apps/island-desktop
+        run: npm ci
+
+      - name: Build Tauri application
+        uses: tauri-apps/tauri-action@v0
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        with:
+          projectPath: apps/island-desktop
+          args: --target ${{ matrix.target }} --bundles ${{ matrix.bundles }}
+
+      - name: Stage release artifacts (macOS)
+        if: runner.os == 'macOS'
+        shell: bash
+        run: |
+          mkdir -p release-artifacts
+          BUNDLE_DIR="apps/island-desktop/src-tauri/target/${{ matrix.target }}/release/bundle"
+          cp "$BUNDLE_DIR"/dmg/*.dmg release-artifacts/
+          if [ -d "$BUNDLE_DIR/macos/Tentacle.app" ]; then
+            ditto -c -k --sequesterRsrc --keepParent \
+              "$BUNDLE_DIR/macos/Tentacle.app" \
+              "release-artifacts/Tentacle_${{ matrix.target }}.app.zip"
+          fi
+          ls -lh release-artifacts/
+
+      - name: Stage release artifacts (Windows)
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          New-Item -ItemType Directory -Force -Path release-artifacts | Out-Null
+          $targetDir = "apps/island-desktop/src-tauri/target/${{ matrix.target }}/release"
+          Copy-Item "$targetDir/bundle/nsis/*.exe" -Destination "release-artifacts/"
+          if (Test-Path "$targetDir/antigravity-dynamic-island.exe") {
+            Copy-Item "$targetDir/antigravity-dynamic-island.exe" -Destination "release-artifacts/Tentacle.exe"
+          }
+          Get-ChildItem release-artifacts
+
+      - name: Upload build artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: tentacle-${{ matrix.target }}
+          path: release-artifacts/*
+          if-no-files-found: error
+
+  release:
+    name: Create GitHub Release
+    needs: build
+    if: startsWith(github.ref, 'refs/tags/v')
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Download all build artifacts
+        uses: actions/download-artifact@v4
+        with:
+          path: artifacts
+          merge-multiple: true
+
+      - name: Publish GitHub Release
+        uses: softprops/action-gh-release@v2
+        with:
+          draft: false
+          generate_release_notes: true
+          files: artifacts/*

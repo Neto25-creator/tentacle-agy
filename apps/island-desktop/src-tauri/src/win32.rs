@@ -100,12 +100,82 @@ struct CGPoint {
 extern "C" {
     fn CGEventCreate(source: *const std::ffi::c_void) -> *mut std::ffi::c_void;
     fn CGEventGetLocation(event: *const std::ffi::c_void) -> CGPoint;
+    fn CGPreflightScreenCaptureAccess() -> bool;
+    fn CGRequestScreenCaptureAccess() -> bool;
 }
 
 #[cfg(target_os = "macos")]
 #[link(name = "CoreFoundation", kind = "framework")]
 extern "C" {
     fn CFRelease(cf: *const std::ffi::c_void);
+}
+
+#[cfg(target_os = "macos")]
+#[link(name = "AppKit", kind = "framework")]
+extern "C" {}
+
+#[cfg(target_os = "macos")]
+#[link(name = "objc")]
+extern "C" {
+    fn objc_getClass(name: *const std::ffi::c_char) -> *mut std::ffi::c_void;
+    fn sel_registerName(name: *const std::ffi::c_char) -> *const std::ffi::c_void;
+    fn objc_msgSend();
+    fn objc_autoreleasePoolPush() -> *mut std::ffi::c_void;
+    fn objc_autoreleasePoolPop(pool: *mut std::ffi::c_void);
+}
+
+#[cfg(target_os = "macos")]
+struct AutoreleasePool(*mut std::ffi::c_void);
+
+#[cfg(target_os = "macos")]
+impl AutoreleasePool {
+    unsafe fn new() -> Self {
+        Self(objc_autoreleasePoolPush())
+    }
+}
+
+#[cfg(target_os = "macos")]
+impl Drop for AutoreleasePool {
+    fn drop(&mut self) {
+        if !self.0.is_null() {
+            unsafe {
+                objc_autoreleasePoolPop(self.0);
+            }
+        }
+    }
+}
+
+#[cfg(target_os = "macos")]
+unsafe fn nsstring_to_string(
+    ns_str: *mut std::ffi::c_void,
+    sel_utf8: *const std::ffi::c_void,
+    msg_send_cstr: unsafe extern "C" fn(
+        *mut std::ffi::c_void,
+        *const std::ffi::c_void,
+    ) -> *const std::ffi::c_char,
+) -> Option<String> {
+    if ns_str.is_null() {
+        return None;
+    }
+    let c_ptr = msg_send_cstr(ns_str, sel_utf8);
+    if c_ptr.is_null() {
+        return None;
+    }
+    Some(
+        std::ffi::CStr::from_ptr(c_ptr)
+            .to_string_lossy()
+            .into_owned(),
+    )
+}
+
+#[cfg(target_os = "macos")]
+fn is_antigravity_app_identity(name: Option<&str>, bundle_id: Option<&str>) -> bool {
+    let combined = format!("{} {}", name.unwrap_or(""), bundle_id.unwrap_or("")).to_lowercase();
+    combined.contains("antigravity")
+        && !combined.contains("tentacle")
+        && !combined.contains("dynamic island")
+        && !combined.contains("dynamic-island")
+        && !combined.contains("antigravity-island")
 }
 
 #[cfg(target_os = "macos")]
@@ -132,6 +202,7 @@ pub fn get_cursor_pos_scaled(_scale: f64) -> Option<(i32, i32)> {
 }
 
 #[cfg(not(windows))]
+#[allow(dead_code)]
 pub fn get_cursor_pos() -> Option<(i32, i32)> {
     #[cfg(target_os = "macos")]
     {
@@ -227,7 +298,67 @@ pub fn is_antigravity_foreground() -> bool {
     }
 }
 
-#[cfg(not(windows))]
+#[cfg(target_os = "macos")]
+pub fn is_antigravity_foreground() -> bool {
+    unsafe {
+        let _pool = AutoreleasePool::new();
+
+        let cls = objc_getClass(b"NSWorkspace\0".as_ptr() as *const std::ffi::c_char);
+        if cls.is_null() {
+            return false;
+        }
+
+        let sel_shared = sel_registerName(b"sharedWorkspace\0".as_ptr() as *const std::ffi::c_char);
+        let sel_frontmost =
+            sel_registerName(b"frontmostApplication\0".as_ptr() as *const std::ffi::c_char);
+        let sel_pid = sel_registerName(b"processIdentifier\0".as_ptr() as *const std::ffi::c_char);
+        let sel_localized_name =
+            sel_registerName(b"localizedName\0".as_ptr() as *const std::ffi::c_char);
+        let sel_bundle_id =
+            sel_registerName(b"bundleIdentifier\0".as_ptr() as *const std::ffi::c_char);
+        let sel_utf8 = sel_registerName(b"UTF8String\0".as_ptr() as *const std::ffi::c_char);
+
+        let msg_send_id: unsafe extern "C" fn(
+            *mut std::ffi::c_void,
+            *const std::ffi::c_void,
+        ) -> *mut std::ffi::c_void = std::mem::transmute(objc_msgSend as *const ());
+
+        let msg_send_i32: unsafe extern "C" fn(
+            *mut std::ffi::c_void,
+            *const std::ffi::c_void,
+        ) -> i32 = std::mem::transmute(objc_msgSend as *const ());
+
+        let msg_send_cstr: unsafe extern "C" fn(
+            *mut std::ffi::c_void,
+            *const std::ffi::c_void,
+        ) -> *const std::ffi::c_char = std::mem::transmute(objc_msgSend as *const ());
+
+        let workspace = msg_send_id(cls, sel_shared);
+        if workspace.is_null() {
+            return false;
+        }
+
+        let front_app = msg_send_id(workspace, sel_frontmost);
+        if front_app.is_null() {
+            return false;
+        }
+
+        let pid = msg_send_i32(front_app, sel_pid);
+        if pid == std::process::id() as i32 {
+            return false;
+        }
+
+        let name_ns = msg_send_id(front_app, sel_localized_name);
+        let bundle_ns = msg_send_id(front_app, sel_bundle_id);
+
+        let name = nsstring_to_string(name_ns, sel_utf8, msg_send_cstr);
+        let bundle_id = nsstring_to_string(bundle_ns, sel_utf8, msg_send_cstr);
+
+        is_antigravity_app_identity(name.as_deref(), bundle_id.as_deref())
+    }
+}
+
+#[cfg(not(any(windows, target_os = "macos")))]
 pub fn is_antigravity_foreground() -> bool {
     false
 }
@@ -258,6 +389,89 @@ pub fn is_right_button_down() -> bool {
 }
 
 #[cfg(not(windows))]
+#[allow(dead_code)]
 pub fn is_right_button_down() -> bool {
     false
+}
+
+#[cfg(target_os = "macos")]
+#[allow(dead_code)]
+pub fn check_screen_recording_permission() -> bool {
+    unsafe { CGPreflightScreenCaptureAccess() }
+}
+
+#[cfg(not(target_os = "macos"))]
+#[allow(dead_code)]
+pub fn check_screen_recording_permission() -> bool {
+    true
+}
+
+#[cfg(target_os = "macos")]
+#[allow(dead_code)]
+pub fn request_screen_recording_permission() -> bool {
+    unsafe { CGRequestScreenCaptureAccess() }
+}
+
+#[cfg(not(target_os = "macos"))]
+#[allow(dead_code)]
+pub fn request_screen_recording_permission() -> bool {
+    true
+}
+
+#[cfg(target_os = "macos")]
+#[allow(dead_code)]
+pub fn open_screen_recording_settings() {
+    let _ = std::process::Command::new("open")
+        .arg("x-apple.systempreferences:com.apple.preference.security?Privacy_ScreenCapture")
+        .spawn();
+}
+
+#[cfg(not(target_os = "macos"))]
+#[allow(dead_code)]
+pub fn open_screen_recording_settings() {}
+
+#[allow(dead_code)]
+pub fn start_native_drag(window: &WebviewWindow) {
+    let _ = window.set_ignore_cursor_events(false);
+    let _ = window.start_dragging();
+}
+
+#[cfg(all(test, target_os = "macos"))]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn antigravity_identity_matching() {
+        assert!(is_antigravity_app_identity(Some("Antigravity"), Some("com.google.antigravity")));
+        assert!(is_antigravity_app_identity(Some("Antigravity"), None));
+        assert!(is_antigravity_app_identity(None, Some("com.google.Antigravity")));
+
+        assert!(!is_antigravity_app_identity(
+            Some("Tentacle"),
+            Some("com.tentacle.antigravity-island")
+        ));
+        assert!(!is_antigravity_app_identity(
+            Some("Antigravity Dynamic Island"),
+            None
+        ));
+        assert!(!is_antigravity_app_identity(
+            Some("antigravity-dynamic-island"),
+            None
+        ));
+        assert!(!is_antigravity_app_identity(Some("Safari"), Some("com.apple.Safari")));
+        assert!(!is_antigravity_app_identity(None, None));
+    }
+
+    #[test]
+    fn macos_ffi_smoke_tests() {
+        // Verify ObjC FFI works on both main and background threads without crashing
+        let _ = is_antigravity_foreground();
+        let bg = std::thread::spawn(|| is_antigravity_foreground())
+            .join()
+            .expect("background thread should not panic");
+        let _ = bg;
+
+        // Verify CoreGraphics CGPreflightScreenCaptureAccess links and runs cleanly
+        let _ = check_screen_recording_permission();
+    }
 }

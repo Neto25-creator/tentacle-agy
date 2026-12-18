@@ -35,10 +35,14 @@ const COLLAPSED_HEIGHT = 36;
 const EXPANDED_WIDTH = 336;
 const EXPANDED_BASE_HEIGHT = 232;
 const EXPANDED_WITH_FILES_HEIGHT = 278;
-const MASCOT_EXTRA_WIDTH = 54;
+const MASCOT_EXTRA_WIDTH = 62;
 
 const EASE_OUT: [number, number, number, number] = [0.22, 1, 0.36, 1];
 const EASE_IN_OUT: [number, number, number, number] = [0.4, 0, 0.2, 1];
+const IS_MAC =
+  typeof navigator !== "undefined" &&
+  /Mac|iPhone|iPad/i.test(navigator.platform || navigator.userAgent);
+const DRAG_THRESHOLD_PX = 5;
 
 export function DynamicIsland() {
   const island = useIslandState();
@@ -66,6 +70,8 @@ export function DynamicIsland() {
   const [pillLevitating, setPillLevitating] = useState(false);
   const [attachedScreenshots, setAttachedScreenshots] = useState<CapturedScreenshot[]>([]);
   const [capturingScreen, setCapturingScreen] = useState(false);
+  const [needsScreenPermission, setNeedsScreenPermission] = useState(false);
+  const [checkingScreenPermission, setCheckingScreenPermission] = useState(false);
   const [hidingForCapture, setHidingForCapture] = useState(false);
   const [cameraBtnHovered, setCameraBtnHovered] = useState(false);
   const [cameraSnapKey, setCameraSnapKey] = useState(0);
@@ -90,6 +96,9 @@ export function DynamicIsland() {
   const inputRef = useRef<HTMLInputElement | null>(null);
   const hoverOpenTimer = useRef<number | null>(null);
   const hoverCloseTimer = useRef<number | null>(null);
+  const didDragRef = useRef(false);
+  const pointerDownRef = useRef(false);
+  const dragCleanupRef = useRef<(() => void) | null>(null);
 
   // Mede a posição original da pílula na abertura e inicia a animação de entrada com o tentáculo
   useLayoutEffect(() => {
@@ -208,8 +217,9 @@ export function DynamicIsland() {
   const hasFiles = (island.generatedFiles?.length ?? 0) > 0;
   const hasAttachments = attachedScreenshots.length > 0;
   const expandedHeight =
-    (hasFiles ? EXPANDED_WITH_FILES_HEIGHT : EXPANDED_BASE_HEIGHT) +
-    (hasAttachments ? 46 : 0);
+    (hasFiles && !needsScreenPermission
+      ? EXPANDED_WITH_FILES_HEIGHT
+      : EXPANDED_BASE_HEIGHT) + (hasAttachments ? 46 : 0);
 
   // Sincroniza hitbox (mascote ao lado esquerdo + pílula) com a camada Win32
   useEffect(() => {
@@ -326,11 +336,20 @@ export function DynamicIsland() {
     };
   }, [expanded, collapse]);
 
+  useEffect(() => {
+    return () => {
+      dragCleanupRef.current?.();
+      dragCleanupRef.current = null;
+    };
+  }, []);
+
   const handleMouseEnter = () => {
     clearTimers();
     if (!expanded && !pillLevitatingRef.current && !introRunningRef.current) {
       hoverOpenTimer.current = window.setTimeout(() => {
-        setExpanded(true);
+        if (!pointerDownRef.current) {
+          setExpanded(true);
+        }
       }, 180);
     }
   };
@@ -348,11 +367,70 @@ export function DynamicIsland() {
   };
 
   const handleMouseDown = (e: React.MouseEvent) => {
-    if (e.button === 2) {
+    if (!IS_MAC && e.button === 2 && !e.defaultPrevented) {
       e.preventDefault();
       clearTimers();
       invoke("start_right_drag").catch(() => {});
     }
+  };
+
+  const handlePointerDragStart = (e: React.MouseEvent) => {
+    if (!IS_MAC) {
+      if (e.button === 2) {
+        e.preventDefault();
+        clearTimers();
+        invoke("start_right_drag").catch(() => {});
+      }
+      return;
+    }
+
+    if (e.button !== 0) return;
+
+    const target = e.target as HTMLElement | null;
+    if (target?.closest("button, input, textarea, select, a, [role='button']")) {
+      return;
+    }
+
+    dragCleanupRef.current?.();
+    didDragRef.current = false;
+    pointerDownRef.current = true;
+
+    const startX = e.clientX;
+    const startY = e.clientY;
+
+    const cleanup = () => {
+      pointerDownRef.current = false;
+      window.removeEventListener("mousemove", onMouseMove);
+      window.removeEventListener("mouseup", onMouseUp);
+      window.removeEventListener("blur", onBlurCleanup);
+      if (dragCleanupRef.current === cleanup) {
+        dragCleanupRef.current = null;
+      }
+    };
+
+    const onMouseMove = (moveEvent: MouseEvent) => {
+      const dx = moveEvent.clientX - startX;
+      const dy = moveEvent.clientY - startY;
+      if (Math.hypot(dx, dy) >= DRAG_THRESHOLD_PX) {
+        didDragRef.current = true;
+        cleanup();
+        clearTimers();
+        invoke("start_window_drag").catch(() => {});
+      }
+    };
+
+    const onMouseUp = () => {
+      cleanup();
+    };
+
+    const onBlurCleanup = () => {
+      cleanup();
+    };
+
+    dragCleanupRef.current = cleanup;
+    window.addEventListener("mousemove", onMouseMove);
+    window.addEventListener("mouseup", onMouseUp);
+    window.addEventListener("blur", onBlurCleanup);
   };
 
   const handleFlyingComplete = useCallback((id: string) => {
@@ -370,7 +448,7 @@ export function DynamicIsland() {
     }, 40);
   }, []);
 
-  const handleCaptureScreenshot = async () => {
+  const handleCaptureScreenshot = async (skipPermissionCheck = false) => {
     if (capturingScreen) return;
 
     clearTimers();
@@ -378,12 +456,27 @@ export function DynamicIsland() {
     setFeedback(null);
     setExpanded(true);
 
+    const isTauriEnv =
+      typeof window !== "undefined" && "__TAURI_INTERNALS__" in window;
+
+    if (isTauriEnv && IS_MAC && !skipPermissionCheck) {
+      try {
+        const hasPermission = await invoke<boolean>("check_screen_recording_permission");
+        if (!hasPermission) {
+          invoke("request_screen_recording_permission").catch(() => {});
+          setNeedsScreenPermission(true);
+          setCapturingScreen(false);
+          return;
+        }
+        setNeedsScreenPermission(false);
+      } catch {
+        // Segue a captura normalmente caso o comando não esteja disponível
+      }
+    }
+
     // 1. Mascote aperta o obturador e dispara o flash saindo da câmera fotográfica
     setCameraSnapKey((k) => k + 1);
     await new Promise((r) => window.setTimeout(r, 95));
-
-    const isTauriEnv =
-      typeof window !== "undefined" && "__TAURI_INTERNALS__" in window;
 
     let shot: CapturedScreenshot;
     if (isTauriEnv) {
@@ -418,6 +511,36 @@ export function DynamicIsland() {
       targetX,
       targetY,
     });
+  };
+
+  const handleOpenScreenSettings = () => {
+    invoke("open_screen_recording_settings").catch(() => {});
+  };
+
+  const handleRetryScreenPermission = async () => {
+    if (checkingScreenPermission || capturingScreen) return;
+
+    const isTauriEnv =
+      typeof window !== "undefined" && "__TAURI_INTERNALS__" in window;
+
+    if (isTauriEnv && IS_MAC) {
+      setCheckingScreenPermission(true);
+      try {
+        const hasPermission = await invoke<boolean>("check_screen_recording_permission");
+        if (!hasPermission) {
+          setFeedback("Permissão ainda pendente nos Ajustes.");
+          window.setTimeout(() => setFeedback(null), 3000);
+          return;
+        }
+      } catch {
+        // Caso a checagem falhe, prossegue para tentar capturar
+      } finally {
+        setCheckingScreenPermission(false);
+      }
+    }
+
+    setNeedsScreenPermission(false);
+    void handleCaptureScreenshot(true);
   };
 
   const handleRemoveScreenshot = (id: string) => {
@@ -540,6 +663,9 @@ export function DynamicIsland() {
 
   const canSend =
     !sending && (promptText.trim().length > 0 || attachedScreenshots.length > 0);
+  const dragHint = IS_MAC
+    ? "Arraste para mover (3 dedos)"
+    : "Botão direito para mover";
 
   return (
     <div
@@ -636,6 +762,10 @@ export function DynamicIsland() {
         onMouseDown={handleMouseDown}
         onContextMenu={(e) => e.preventDefault()}
         onClick={(e) => {
+          if (didDragRef.current) {
+            didDragRef.current = false;
+            return;
+          }
           if (e.button === 0 && !expanded && !introRunningRef.current) openAndFocus();
         }}
         className={`island-surface relative z-10 ${expanded ? "is-expanded" : ""} pointer-events-auto overflow-hidden cursor-pointer select-none`}
@@ -647,6 +777,7 @@ export function DynamicIsland() {
               initial={{ opacity: 0 }}
               animate={{ opacity: 1, transition: { duration: 0.16, delay: 0.2 } }}
               exit={{ opacity: 0, transition: { duration: 0.08 } }}
+              onMouseDown={handlePointerDragStart}
               className="h-[36px] px-4 flex items-center justify-between gap-2.5"
             >
               <div className="flex items-center gap-2.5 min-w-0">
@@ -675,7 +806,12 @@ export function DynamicIsland() {
               className="p-3.5 h-full flex flex-col justify-between gap-2.5 cursor-default"
             >
               {/* Cabeçalho estilo Antigravity */}
-              <div className="flex items-center justify-between gap-2 px-0.5">
+              <div
+                onMouseDown={handlePointerDragStart}
+                className={`flex items-center justify-between gap-2 px-0.5 ${
+                  IS_MAC ? "cursor-grab active:cursor-grabbing" : ""
+                }`}
+              >
                 <div className="flex items-center gap-2 min-w-0">
                   <StatusIndicator status={!antigravityInstalled ? "waiting_user" : island.status} />
                   <h1 className="text-[13px] font-medium agy-text truncate">
@@ -839,23 +975,62 @@ export function DynamicIsland() {
                 </div>
               ) : (
                 <>
-                  {/* Resumo curto (2-3 linhas) + arquivos gerados clicáveis */}
-                  <div className="agy-panel rounded-2xl px-3.5 py-2.5 flex flex-col gap-2">
-                    <p className="text-[12.5px] leading-relaxed agy-text-secondary line-clamp-3">
-                      {island.summary || "Nenhuma atualização recente."}
-                    </p>
-                    {hasFiles && (
-                      <div className="flex flex-col gap-1.5 pt-0.5">
-                        {island.generatedFiles.slice(0, 2).map((file) => (
-                          <FileAttachmentChip
-                            key={file.path}
-                            file={file}
-                            onOpen={handleOpenFile}
-                          />
-                        ))}
+                  {/* Aviso inline de permissão de Gravação de Tela no macOS ou resumo curto + arquivos */}
+                  {needsScreenPermission ? (
+                    <div className="agy-panel rounded-2xl px-3 py-2.5 flex flex-col gap-2 border border-amber-400/20">
+                      <div className="flex items-start justify-between gap-2">
+                        <div className="flex items-start gap-2 min-w-0">
+                          <AlertTriangle className="w-3.5 h-3.5 text-amber-400 shrink-0 mt-0.5" />
+                          <p className="text-[11.5px] leading-snug agy-text-secondary">
+                            Permita &apos;Gravação de Tela&apos; para o Tentacle capturar outras janelas.
+                          </p>
+                        </div>
+                        <button
+                          type="button"
+                          onClick={() => setNeedsScreenPermission(false)}
+                          title="Fechar aviso"
+                          aria-label="Fechar aviso"
+                          className="h-5 w-5 shrink-0 rounded-md flex items-center justify-center agy-text-subtle hover:agy-text transition-colors"
+                        >
+                          <X className="w-3 h-3" />
+                        </button>
                       </div>
-                    )}
-                  </div>
+                      <div className="flex items-center justify-end gap-1.5">
+                        <button
+                          type="button"
+                          onClick={handleOpenScreenSettings}
+                          className="px-2.5 py-1 rounded-lg text-[11px] font-medium agy-btn cursor-pointer"
+                        >
+                          Abrir Ajustes
+                        </button>
+                        <button
+                          type="button"
+                          disabled={checkingScreenPermission}
+                          onClick={() => void handleRetryScreenPermission()}
+                          className="px-2.5 py-1 rounded-lg text-[11px] font-medium bg-[#2F71E3] hover:bg-[#2560c7] text-white transition-colors disabled:opacity-50 cursor-pointer"
+                        >
+                          {checkingScreenPermission ? "Verificando..." : "Já permiti"}
+                        </button>
+                      </div>
+                    </div>
+                  ) : (
+                    <div className="agy-panel rounded-2xl px-3.5 py-2.5 flex flex-col gap-2">
+                      <p className="text-[12.5px] leading-relaxed agy-text-secondary line-clamp-3">
+                        {island.summary || "Nenhuma atualização recente."}
+                      </p>
+                      {hasFiles && (
+                        <div className="flex flex-col gap-1.5 pt-0.5">
+                          {island.generatedFiles.slice(0, 2).map((file) => (
+                            <FileAttachmentChip
+                              key={file.path}
+                              file={file}
+                              onOpen={handleOpenFile}
+                            />
+                          ))}
+                        </div>
+                      )}
+                    </div>
+                  )}
 
                   {/* Composer estilo Antigravity com captura de tela à esquerda e botão azul #2F71E3 */}
                   <form
@@ -906,7 +1081,7 @@ export function DynamicIsland() {
                       <button
                         type="button"
                         disabled={capturingScreen}
-                        onClick={handleCaptureScreenshot}
+                        onClick={() => void handleCaptureScreenshot()}
                         onMouseEnter={() => {
                           setCameraBtnHovered(true);
                           setMascotFocusTarget({ x: 0.15, y: 0.25 });
@@ -971,13 +1146,13 @@ export function DynamicIsland() {
               )}
 
               {/* Rodapé limpo */}
-              <div className="flex items-center justify-between text-[10.5px] agy-text-subtle px-0.5">
+              <div className="flex items-center justify-between gap-2 text-[10.5px] agy-text-subtle px-0.5">
                 <span className="truncate">
                   {feedback
                     ? feedback
                     : island.connected
-                      ? "Conectado · Botão direito para mover"
-                      : "Botão direito para mover · Ctrl+Shift+Space"}
+                      ? `Conectado · ${dragHint}`
+                      : `${dragHint} · Ctrl+Shift+Space`}
                 </span>
                 <span className="shrink-0 opacity-75">Ctrl+Shift+Space</span>
               </div>

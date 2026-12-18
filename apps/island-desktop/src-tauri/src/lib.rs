@@ -262,29 +262,20 @@ async fn send_quick_prompt(
         return Err("Digite uma mensagem ou anexe uma captura antes de enviar.".to_string());
     }
 
-    let final_prompt = if attached_paths.is_empty() {
-        trimmed.to_string()
-    } else {
-        let refs = attached_paths
-            .iter()
-            .map(|p| format!("[Captura de tela anexada: {}]", p))
-            .collect::<Vec<_>>()
-            .join("\n");
-        if trimmed.is_empty() {
-            format!("Analise a captura de tela anexada:\n{}", refs)
-        } else {
-            format!("{}\n\n{}", trimmed, refs)
-        }
-    };
-
     let session = {
         let guard = shared.read().await;
         guard.session.clone()
     };
 
     let client = reqwest::Client::new();
-    let cid = antigravity_api::create_quick_conversation(&client, &session, &final_prompt, Some("flash"))
-        .await?;
+    let cid = antigravity_api::create_quick_conversation_with_attachments(
+        &client,
+        &session,
+        trimmed,
+        &attached_paths,
+        Some("flash"),
+    )
+    .await?;
 
     let display_title = if trimmed.is_empty() {
         "Captura de tela".to_string()
@@ -294,11 +285,17 @@ async fn send_quick_prompt(
         trimmed.to_string()
     };
 
+    let activity_source = if trimmed.is_empty() {
+        "Captura de tela"
+    } else {
+        trimmed
+    };
+
     let snapshot = {
         let mut guard = shared.write().await;
         let now = now_ms();
         guard.island.status = AgentVisualState::Running;
-        guard.island.activity_label = infer_activity_from_text(&final_prompt);
+        guard.island.activity_label = infer_activity_from_text(activity_source);
         guard.island.conversation_id = Some(cid.clone());
         guard.island.title = display_title;
         guard.island.summary = if attached_paths.is_empty() {
@@ -345,6 +342,30 @@ async fn open_file(path: String) -> Result<bool, String> {
             .map_err(|e| format!("Não foi possível abrir o arquivo: {}", e))?;
     }
     Ok(true)
+}
+
+#[tauri::command]
+async fn start_window_drag(app: tauri::AppHandle) -> Result<(), String> {
+    if let Some(window) = app.get_webview_window("main") {
+        win32::start_native_drag(&window);
+    }
+    Ok(())
+}
+
+#[tauri::command]
+async fn check_screen_recording_permission() -> Result<bool, String> {
+    Ok(win32::check_screen_recording_permission())
+}
+
+#[tauri::command]
+async fn request_screen_recording_permission() -> Result<bool, String> {
+    Ok(win32::request_screen_recording_permission())
+}
+
+#[tauri::command]
+async fn open_screen_recording_settings() -> Result<(), String> {
+    win32::open_screen_recording_settings();
+    Ok(())
 }
 
 #[tauri::command]
@@ -654,13 +675,15 @@ pub fn run() {
                     }
                 });
 
-                // Task 1B: Auto-hide quando o Antigravity estiver em primeiro plano
+                // Task 1B: Auto-hide quando o Antigravity estiver em primeiro plano (Windows e macOS)
                 let win_vis = window.clone();
                 let app_vis = app_handle.clone();
                 tauri::async_runtime::spawn(async move {
+                    // Breve pausa inicial para exibir a animação de abertura do tentáculo ao iniciar o app
+                    tokio::time::sleep(Duration::from_millis(4400)).await;
                     let mut hidden_for_ag = false;
                     loop {
-                        tokio::time::sleep(Duration::from_millis(150)).await;
+                        tokio::time::sleep(Duration::from_millis(180)).await;
                         let ag_active = win32::is_antigravity_foreground();
                         if ag_active && !hidden_for_ag {
                             win32::set_window_visible_no_focus(&win_vis, false);
@@ -681,10 +704,21 @@ pub fn run() {
                 bridge_server::start_bridge_server(shared_bridge, app_bridge).await;
             });
 
-            // Task 3: Sync real em tempo real (ConversationService + transcript.jsonl) com prioridade para tasks rodando
+            // Task 3: Sync real em tempo real (descoberta automática de sessão + ConversationService + transcript.jsonl)
             let shared_poll = shared.clone();
             let app_poll = app_handle.clone();
             tauri::async_runtime::spawn(async move {
+                // Semeia sessão local automaticamente a partir de ~/.gemini/antigravity/daemon/hub_*.json
+                if let Some(discovered) = antigravity_api::discover_local_session() {
+                    let mut guard = shared_poll.write().await;
+                    if guard.session.ls_address.is_none() {
+                        guard.session.ls_address = discovered.ls_address;
+                    }
+                    if guard.session.csrf_token.is_none() {
+                        guard.session.csrf_token = discovered.csrf_token;
+                    }
+                }
+
                 let client = reqwest::Client::new();
 
                 loop {
@@ -716,17 +750,13 @@ pub fn run() {
                         }
                     }
 
-                    // 2. Consulta ConversationService (se disponível) + transcript.jsonl da conversa selecionada/ativa
-                    let api_conv = if session.ls_address.is_some() && session.csrf_token.is_some() {
-                        antigravity_api::fetch_conversation(
-                            &client,
-                            &session,
-                            selected_id.as_deref(),
-                        )
-                        .await
-                    } else {
-                        None
-                    };
+                    // 2. Consulta ConversationService (com descoberta automática local) + transcript.jsonl
+                    let api_conv = antigravity_api::fetch_conversation(
+                        &client,
+                        &session,
+                        selected_id.as_deref(),
+                    )
+                    .await;
 
                     let target_cid = selected_id
                         .as_deref()
@@ -852,7 +882,11 @@ pub fn run() {
             send_quick_prompt,
             open_antigravity,
             open_file,
+            start_window_drag,
             start_right_drag,
+            check_screen_recording_permission,
+            request_screen_recording_permission,
+            open_screen_recording_settings,
             check_antigravity_installed,
             check_plugin_installed,
             install_antigravity_plugin,

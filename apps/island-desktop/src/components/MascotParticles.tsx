@@ -257,7 +257,7 @@ export function PillGripTentacles({ active, x }: PillGripTentaclesProps) {
           animate={{ opacity: 1 }}
           exit={{ opacity: 0, transition: { duration: 0.16 } }}
           style={{ left: x - 4, top: -5 }}
-          className="pointer-events-none absolute z-20 w-[46px] h-[18px]"
+          className="pointer-events-none absolute z-20 w-[52px] h-[20px]"
         >
           <svg
             viewBox="0 0 46 18"

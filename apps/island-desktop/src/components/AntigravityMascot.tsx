@@ -375,12 +375,12 @@ export function AntigravityMascot({
       try {
         if (kind === "hide_peek") {
           // Vai para o canto direito da pílula, se esconde, segura a borda superior com os 2 tentáculos e espia
-          const hideX = 50 + pillWidthRef.current - 58;
+          const hideX = 56 + pillWidthRef.current - 64;
 
           await controls.start({
             x: hideX,
-            y: 3,
-            scale: 0.82,
+            y: 2,
+            scale: 0.78,
             rotate: 10,
             transition: { duration: 0.3, ease: [0.22, 1, 0.36, 1] },
           });
@@ -391,8 +391,8 @@ export function AntigravityMascot({
           targetLook.current = { x: -0.85, y: 0.15 };
           await controls.start({
             x: hideX,
-            y: -21,
-            scale: 0.96,
+            y: -24,
+            scale: 0.94,
             rotate: 0,
             transition: { duration: 0.38, ease: [0.22, 1, 0.36, 1] },
           });
@@ -404,8 +404,8 @@ export function AntigravityMascot({
 
           await controls.start({
             x: hideX,
-            y: 3,
-            scale: 0.82,
+            y: 2,
+            scale: 0.78,
             rotate: -6,
             transition: { duration: 0.28, ease: [0.4, 0, 0.2, 1] },
           });
@@ -1142,7 +1142,7 @@ export function AntigravityMascot({
       style={{
         zIndex: activeAnim === "hide_peek" ? 0 : 20,
       }}
-      className="pointer-events-auto relative w-[38px] h-[42px] shrink-0 flex items-center justify-center bg-transparent border-0 p-0 focus:outline-none cursor-pointer select-none"
+      className="pointer-events-auto relative w-[44px] h-[48px] shrink-0 flex items-center justify-center bg-transparent border-0 p-0 focus:outline-none cursor-pointer select-none"
     >
       <MascotParticles
         activeAnim={activeAnim}

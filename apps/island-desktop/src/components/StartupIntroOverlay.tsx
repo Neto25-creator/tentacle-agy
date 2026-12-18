@@ -20,7 +20,7 @@ interface SpineSample {
   x: number;
   y: number;
   r: number;
-  /** 'back' = atrás da pílula (z-[5]); 'front' = na frente da pílula (z-30) */
+  /** 'front' = frente da pílula (z-30); 'back' = atrás da pílula (z-[5]) */
   layer: "back" | "front";
 }
 
@@ -88,7 +88,9 @@ function evalCubicBezier(
 
 /**
  * Calcula bordas superior/inferior, brilho e normais de TODA a espinha do tentáculo
- * como uma única curva contínua, garantindo zero degrau de espessura ou ângulo nas junções.
+ * como uma única curva contínua.
+ * Convenção de normal: quando dx > 0, (dy/len, -dx/len) aponta PARA CIMA (menor Y)
+ * e (-dy/len, dx/len) aponta PARA BAIXO (maior Y, lado das ventosas).
  */
 function computeUnifiedEdges(samples: SpineSample[]): UnifiedEdgePoint[] {
   const n = samples.length;
@@ -101,9 +103,10 @@ function computeUnifiedEdges(samples: SpineSample[]): UnifiedEdgePoint[] {
     const dx = next.x - prev.x;
     const dy = next.y - prev.y;
     const len = Math.hypot(dx, dy) || 1;
-    // Normal contínua perpendicular à tangente (orientada de forma consistente ao longo da espiral)
-    const nx = -dy / len;
-    const ny = dx / len;
+
+    // Normal apontando para cima do tentáculo (lado do brilho)
+    const nx = dy / len;
+    const ny = -dx / len;
     const s = samples[i];
 
     edges.push({
@@ -111,8 +114,8 @@ function computeUnifiedEdges(samples: SpineSample[]): UnifiedEdgePoint[] {
       ty: s.y + ny * s.r,
       bx: s.x - nx * s.r,
       by: s.y - ny * s.r,
-      hx: s.x + nx * (s.r * 0.44),
-      hy: s.y + ny * (s.r * 0.44),
+      hx: s.x + nx * (s.r * 0.45),
+      hy: s.y + ny * (s.r * 0.45),
       cx: s.x,
       cy: s.y,
       r: s.r,
@@ -158,8 +161,8 @@ function buildSliceFromUnifiedEdges(
     const tdx = tip.cx - prev.cx;
     const tdy = tip.cy - prev.cy;
     const tLen = Math.hypot(tdx, tdy) || 1;
-    const capX = tip.cx + (tdx / tLen) * (tip.r * 1.28);
-    const capY = tip.cy + (tdy / tLen) * (tip.r * 1.28);
+    const capX = tip.cx + (tdx / tLen) * (tip.r * 1.3);
+    const capY = tip.cy + (tdy / tLen) * (tip.r * 1.3);
     parts.push(
       `Q ${capX.toFixed(1)} ${capY.toFixed(1)}, ${edges[e].bx.toFixed(1)} ${edges[e].by.toFixed(1)}`,
     );
@@ -183,8 +186,9 @@ function buildSliceFromUnifiedEdges(
     );
   }
 
+  // Ventosas no lado inferior (bx/by = -nx/-ny)
   const cups: SuctionCup[] = [];
-  for (let i = s + 2; i <= e - 1; i += cupStep) {
+  for (let i = s + 2; i <= e - 2; i += cupStep) {
     const pt = edges[i];
     if (pt.r >= 4.2) {
       cups.push({
@@ -205,7 +209,7 @@ function buildSliceFromUnifiedEdges(
 }
 
 /**
- * Trunca a espinha unificada em um comprimento fracionário (0..1) e afila organicamente a ponta livre.
+ * Trunca a espinha unificada em um comprimento fracionário e afila organicamente a ponta livre.
  */
 function truncateUnifiedSpine(full: SpineSample[], activeCount: number): SpineSample[] {
   const clamped = Math.max(0, Math.min(full.length, activeCount));
@@ -225,11 +229,10 @@ function truncateUnifiedSpine(full: SpineSample[], activeCount: number): SpineSa
     });
   }
 
-  // Afila suavemente os últimos pontos para a ponta do tentáculo parecer sempre orgânica e contínua
-  const tailLen = Math.min(7, Math.floor(sliced.length * 0.25));
+  const tailLen = Math.min(7, Math.floor(sliced.length * 0.24));
   for (let i = 0; i < tailLen; i++) {
     const idx = sliced.length - 1 - i;
-    const u = 1 - i / Math.max(1, tailLen); // 1 na ponta, 0 no início do afilamento
+    const u = 1 - i / Math.max(1, tailLen);
     sliced[idx].r = Math.max(2.2, sliced[idx].r * (1 - u * u * 0.62));
   }
 
@@ -243,14 +246,14 @@ export function StartupIntroOverlay({
   onRevealMascot,
   onComplete,
 }: StartupIntroOverlayProps) {
-  // Camada traseira (z-[5]) — braço principal + cruzamento atrás da pílula
-  const backPath1Ref = useRef<SVGPathElement | null>(null);
-  const backHl1Ref = useRef<SVGPathElement | null>(null);
-  const backPath2Ref = useRef<SVGPathElement | null>(null);
-  const backHl2Ref = useRef<SVGPathElement | null>(null);
+  // Camada traseira (z-[5]): APENAS o trecho que passa atrás da pílula (com emendas em área aberta fora da pílula)
+  const backBodyRef = useRef<SVGPathElement | null>(null);
+  const backHlRef = useRef<SVGPathElement | null>(null);
   const backCupsRef = useRef<SVGGElement | null>(null);
 
-  // Camada frontal (z-30) — laços enrolados na frente da pílula + sombra recortada estritamente na pílula
+  // Camada frontal (z-30):
+  // - frontPath1 = Braço completo + Laço 1 como UMA ÚNICA CURVA SEM EMENDA!
+  // - frontPath2 = Laço 2 + ponta viva enrolada (começando na crista acima da pílula, 100% fora da pílula!)
   const frontShadow1Ref = useRef<SVGPathElement | null>(null);
   const frontShadow2Ref = useRef<SVGPathElement | null>(null);
   const frontPath1Ref = useRef<SVGPathElement | null>(null);
@@ -280,7 +283,7 @@ export function StartupIntroOverlay({
     const pillCenterY = pillTop + pillH / 2;
 
     const originX = -38;
-    const originY = pillCenterY + 14;
+    const originY = pillCenterY + 12;
     const offscreenOffsetX = -(pillLeft + pillW + 52);
 
     const startTime = performance.now();
@@ -311,10 +314,8 @@ export function StartupIntroOverlay({
     };
 
     const clearAll = () => {
-      backPath1Ref.current?.setAttribute("d", "");
-      backHl1Ref.current?.setAttribute("d", "");
-      backPath2Ref.current?.setAttribute("d", "");
-      backHl2Ref.current?.setAttribute("d", "");
+      backBodyRef.current?.setAttribute("d", "");
+      backHlRef.current?.setAttribute("d", "");
       frontShadow1Ref.current?.setAttribute("d", "");
       frontShadow2Ref.current?.setAttribute("d", "");
       frontPath1Ref.current?.setAttribute("d", "");
@@ -342,8 +343,12 @@ export function StartupIntroOverlay({
     };
 
     /**
-     * Constrói UMA ÚNICA espinha C¹ contínua desde a borda esquerda até a ponta enrolada na pílula,
-     * com transições tangenciais suaves entre braço -> laço 1 -> verso -> laço 2 -> ponta.
+     * Geometria sem cortes:
+     * 1) Braço + Laço 1 estão TODOS em `layer: "front"` (UMA ÚNICA CURVA sem nenhuma junção!).
+     * 2) A transição front -> back acontece no vale ABAIXO da pílula (ly = pillH + 10, tangente horizontal),
+     *    onde 100% da espessura do tentáculo está abaixo da pílula (zero pixels da pílula cortam a junção!).
+     * 3) A transição back -> front acontece na crista ACIMA da pílula (ly = -9.5, tangente horizontal),
+     *    onde 100% da espessura do tentáculo está acima da pílula (zero pixels da pílula cortam a junção!).
      */
     const buildFullUnifiedSpine = (
       px: number,
@@ -358,98 +363,92 @@ export function StartupIntroOverlay({
     } => {
       const toWorld = makeToWorld(px, py, rot);
 
-      // Pontos de controle com tangentes C¹ contínuas em todas as transições (topo/base da pílula)
-      const pEntry = toWorld(38, -2);
+      // Chegada do braço sobre a borda superior esquerda da pílula (todo em 'front' -> zero emenda!)
+      const pEntry = toWorld(36, -6);
       const pArmP0 = { x: originX, y: originY };
       const armSpan = Math.max(40, pEntry.x - originX);
-      const pArmP1 = { x: originX + armSpan * 0.38, y: originY + Math.sin(wavePhase) * waveAmp };
-      // Tangente de chegada do braço curva suavemente para cima-direita e mergulha no Laço 1 sem quina!
-      const pArmP2 = toWorld(14, -18 + Math.cos(wavePhase) * (waveAmp * 0.45));
+      const pArmP1 = { x: originX + armSpan * 0.42, y: originY + Math.sin(wavePhase) * waveAmp };
+      const pArmP2 = toWorld(14, -14 + Math.cos(wavePhase) * (waveAmp * 0.35));
 
-      // Laço 1 (frente da pílula): continua exatamente a tangente de chegada de pArmP2 -> pEntry!
-      const pC1P1 = toWorld(50, 6);
-      const pC1P2 = toWorld(60, 24);
-      const pC1Bot = toWorld(72, pillH + 2);
+      // Laço 1 (front): desce suavemente pela frente da pílula até o vale ABAIXO da pílula (ly = pillH + 10)
+      const pC1P1 = toWorld(50, -1);
+      const pC1P2 = toWorld(58, pillH + 10);
+      const pBottomTrough = toWorld(74, pillH + 10); // tangente 100% horizontal fora da pílula!
 
-      // Cruzamento traseiro (atrás da pílula): continua exatamente a tangente de saída de pC1Bot!
-      const pBackP1 = toWorld(84, pillH + 10);
-      const pBackP2 = toWorld(94, -10);
-      const pC2Top = toWorld(108, -2);
+      // Cruzamento traseiro (back): sobe por trás da pílula do vale inferior até a crista ACIMA da pílula (ly = -9.5)
+      const pBackP1 = toWorld(90, pillH + 10);
+      const pBackP2 = toWorld(92, -9.5);
+      const pTopCrest = toWorld(108, -9.5); // tangente 100% horizontal fora da pílula!
 
-      // Laço 2 (frente da pílula): continua exatamente a tangente de saída de pC2Top!
-      const pC2P1 = toWorld(118, 6);
-      const pC2P2 = toWorld(126, 24);
-      const pC2Bot = toWorld(138, pillH + 2);
+      // Laço 2 (front): desce pela frente da pílula até a base direita
+      const pC2P1 = toWorld(122, -9.5);
+      const pC2P2 = toWorld(126, pillH + 8);
+      const pC2Bot = toWorld(142, pillH + 7);
 
-      // Ponta viva curvada (frente): continua exatamente a tangente de saída de pC2Bot!
-      const pTipP1 = toWorld(150, pillH + 10);
-      const pTipP2 = toWorld(162, pillH + 2 + curlWiggle * 0.5);
-      const pTipEnd = toWorld(164, pillH - 9 + curlWiggle);
+      // Ponta viva curvada (front): continua suavemente para cima/direita
+      const pTipP1 = toWorld(154, pillH + 6);
+      const pTipP2 = toWorld(162, pillH - 2 + curlWiggle * 0.5);
+      const pTipEnd = toWorld(163, pillH - 12 + curlWiggle);
 
       const samples: SpineSample[] = [];
 
-      // Trecho 1: Braço principal (z-[5]) — 22 amostras
-      const armSteps = 22;
+      // Trecho 1: Braço principal ('front' contínuo com o Laço 1!) — 24 amostras
+      const armSteps = 24;
       for (let i = 0; i <= armSteps; i++) {
         const s = i / armSteps;
         const pos = evalCubicBezier(pArmP0, pArmP1, pArmP2, pEntry, s);
         const env = Math.sin(s * Math.PI);
-        const subtleWave = Math.sin(s * Math.PI * 2 - wavePhase) * (waveAmp * 0.35) * env;
-        const r = 21 + (10.4 - 21) * Math.pow(s, 0.85) + 1.2 * env;
-        samples.push({ x: pos.x, y: pos.y + subtleWave, r, layer: "back" });
+        const subtleWave = Math.sin(s * Math.PI * 2 - wavePhase) * (waveAmp * 0.32) * env;
+        const r = 20.5 + (9.6 - 20.5) * Math.pow(s, 0.85) + 1.1 * env;
+        samples.push({ x: pos.x, y: pos.y + subtleWave, r, layer: "front" });
       }
       const armCount = samples.length;
 
-      // Trecho 2: Laço 1 frontal (z-30) — 14 amostras
-      const c1Steps = 14;
+      // Trecho 2: Laço 1 frontal ('front', continuação direta do braço!) — 16 amostras
+      const c1Steps = 16;
       for (let i = 1; i <= c1Steps; i++) {
         const s = i / c1Steps;
-        const pos = evalCubicBezier(pEntry, pC1P1, pC1P2, pC1Bot, s);
-        const r = 10.4 + (9.0 - 10.4) * s;
+        const pos = evalCubicBezier(pEntry, pC1P1, pC1P2, pBottomTrough, s);
+        const r = 9.6 + (8.4 - 9.6) * s;
         samples.push({ x: pos.x, y: pos.y, r, layer: "front" });
       }
 
-      // Trecho 3: Cruzamento traseiro (z-[5]) — 12 amostras
-      const backSteps = 12;
+      // Trecho 3: Cruzamento traseiro ('back', atrás da pílula) — 16 amostras
+      const backSteps = 16;
       for (let i = 1; i <= backSteps; i++) {
         const s = i / backSteps;
-        const pos = evalCubicBezier(pC1Bot, pBackP1, pBackP2, pC2Top, s);
-        const r = 9.0 + (7.8 - 9.0) * s;
+        const pos = evalCubicBezier(pBottomTrough, pBackP1, pBackP2, pTopCrest, s);
+        const r = 8.4 + (7.5 - 8.4) * s;
         samples.push({ x: pos.x, y: pos.y, r, layer: "back" });
       }
 
-      // Trecho 4: Laço 2 frontal (z-30) — 13 amostras
-      const c2Steps = 13;
+      // Trecho 4: Laço 2 frontal ('front') — 15 amostras
+      const c2Steps = 15;
       for (let i = 1; i <= c2Steps; i++) {
         const s = i / c2Steps;
-        const pos = evalCubicBezier(pC2Top, pC2P1, pC2P2, pC2Bot, s);
-        const r = 7.8 + (6.3 - 7.8) * s;
+        const pos = evalCubicBezier(pTopCrest, pC2P1, pC2P2, pC2Bot, s);
+        const r = 7.5 + (6.0 - 7.5) * s;
         samples.push({ x: pos.x, y: pos.y, r, layer: "front" });
       }
 
-      // Trecho 5: Ponta curvada viva (z-30) — 10 amostras
+      // Trecho 5: Ponta viva curvada ('front') — 10 amostras
       const tipSteps = 10;
       for (let i = 1; i <= tipSteps; i++) {
         const s = i / tipSteps;
         const pos = evalCubicBezier(pC2Bot, pTipP1, pTipP2, pTipEnd, s);
-        const r = 6.3 + (2.3 - 6.3) * Math.pow(s, 0.9);
+        const r = 6.0 + (2.2 - 6.0) * Math.pow(s, 0.9);
         samples.push({ x: pos.x, y: pos.y, r, layer: "front" });
       }
 
       return { samples, armCount };
     };
 
-    /**
-     * Renderiza uma espinha unificada separando em trechos back (z-[5]) e front (z-30)
-     * com sobreposição contínua nas bordas da pílula para parecer 100% uma peça única.
-     */
     const renderUnifiedSpine = (
       samples: SpineSample[],
       px: number,
       py: number,
       rot: number,
     ) => {
-      // Atualiza o clipPath da sombra de contato para acompanhar exatamente a pílula
       if (pillClipRectRef.current) {
         const cx = pillLeft + px + pillW / 2;
         const cy = pillTop + py + pillH / 2;
@@ -469,7 +468,6 @@ export function StartupIntroOverlay({
         return;
       }
 
-      // Agrupa intervalos contíguos de 'back' e 'front' na espinha única
       const runs: Array<{ layer: "back" | "front"; start: number; end: number }> = [];
       let curLayer = edges[0].layer;
       let runStart = 0;
@@ -489,21 +487,16 @@ export function StartupIntroOverlay({
 
       runs.forEach((run, idx) => {
         const isLast = idx === runs.length - 1;
-        // Sobreposição de 2 pontos nos trechos 'back' garante emenda invisível atrás das bordas da pílula
-        const extStart = run.layer === "back" ? Math.max(0, run.start - 2) : Math.max(0, run.start - 1);
-        const extEnd =
-          run.layer === "back"
-            ? Math.min(edges.length - 1, run.end + 2)
-            : isLast
-              ? run.end
-              : Math.min(edges.length - 1, run.end + 1);
+        // Sobreposição de 2 pontos em zona aberta (acima/abaixo da pílula) -> emenda 100% invisível!
+        const extStart = run.start === 0 ? 0 : Math.max(0, run.start - 2);
+        const extEnd = isLast ? run.end : Math.min(edges.length - 1, run.end + 1);
 
         const slice = buildSliceFromUnifiedEdges(
           edges,
           extStart,
           extEnd,
           isLast,
-          run.layer === "back" ? 3 : 4,
+          run.layer === "back" ? 4 : 3,
         );
 
         if (run.layer === "back") {
@@ -515,10 +508,8 @@ export function StartupIntroOverlay({
         }
       });
 
-      backPath1Ref.current?.setAttribute("d", backSlices[0]?.bodyPath ?? "");
-      backHl1Ref.current?.setAttribute("d", backSlices[0]?.highlightPath ?? "");
-      backPath2Ref.current?.setAttribute("d", backSlices[1]?.bodyPath ?? "");
-      backHl2Ref.current?.setAttribute("d", backSlices[1]?.highlightPath ?? "");
+      backBodyRef.current?.setAttribute("d", backSlices[0]?.bodyPath ?? "");
+      backHlRef.current?.setAttribute("d", backSlices[0]?.highlightPath ?? "");
       updateCups(backCupsRef.current, allBackCups);
 
       frontShadow1Ref.current?.setAttribute("d", frontSlices[0]?.bodyPath ?? "");
@@ -594,8 +585,8 @@ export function StartupIntroOverlay({
         const u = easeInOutCubic((t - 2.48) / 0.74);
         onPillTransformRef.current({ x: 0, y: 0, rotate: 0, scaleX: 1, scaleY: 1 });
 
-        const startTipX = pillLeft + 38;
-        const startTipY = pillTop - 2;
+        const startTipX = pillLeft + 36;
+        const startTipY = pillTop - 6;
         const tipX = startTipX + (originX - startTipX) * u;
         const tipY = startTipY + (originY - startTipY) * u + Math.sin(u * Math.PI) * 18;
 
@@ -615,8 +606,8 @@ export function StartupIntroOverlay({
               originY +
               (tipY - originY) * smoothS +
               Math.sin(s * Math.PI * 2 - t * 6.2) * amp * env;
-            const r = 21 + (9.4 - 21) * Math.pow(s, 0.85) + 1.2 * env;
-            samples.push({ x, y, r, layer: "back" });
+            const r = 20.5 + (9.2 - 20.5) * Math.pow(s, 0.85) + 1.1 * env;
+            samples.push({ x, y, r, layer: "front" });
           }
           const tapered = truncateUnifiedSpine(samples, samples.length);
           renderUnifiedSpine(tapered, 0, 0, 0);
@@ -649,13 +640,12 @@ export function StartupIntroOverlay({
 
   if (!active || !pillHomeRect) return null;
 
-  // Gradiente único em coordenadas absolutas de tela (userSpaceOnUse) compartilhado por
-  // ambas as camadas (z-[5] e z-30) para garantir zero quebra de cor entre trechos!
+  // Gradiente único em coordenadas absolutas (userSpaceOnUse) idêntico nas camadas traseira e frontal
   const gradX2 = Math.max(300, pillHomeRect.left + pillHomeRect.width + 20);
 
   return (
     <>
-      {/* CAMADA TRASEIRA (z-[5]): braço principal + trecho cruzando atrás da pílula */}
+      {/* CAMADA TRASEIRA (z-[5]): apenas o trecho passando por trás da pílula */}
       <svg
         className="pointer-events-none fixed inset-0 z-[5] h-full w-full overflow-visible"
         xmlns="http://www.w3.org/2000/svg"
@@ -677,36 +667,17 @@ export function StartupIntroOverlay({
           </linearGradient>
         </defs>
 
+        <path ref={backBodyRef} d="" fill="url(#intro-unified-grad-back)" />
         <path
-          ref={backPath2Ref}
-          d=""
-          fill="url(#intro-unified-grad-back)"
-        />
-        <path
-          ref={backHl2Ref}
-          d=""
-          fill="none"
-          stroke="rgba(255, 255, 255, 0.14)"
-          strokeWidth="2.2"
-          strokeLinecap="round"
-        />
-
-        <path
-          ref={backPath1Ref}
-          d=""
-          fill="url(#intro-unified-grad-back)"
-          style={{ filter: "drop-shadow(0 5px 10px rgba(0, 0, 0, 0.25))" }}
-        />
-        <path
-          ref={backHl1Ref}
+          ref={backHlRef}
           d=""
           fill="none"
           stroke="rgba(255, 255, 255, 0.28)"
-          strokeWidth="3.8"
+          strokeWidth="3.0"
           strokeLinecap="round"
         />
         <g ref={backCupsRef}>
-          {Array.from({ length: 14 }).map((_, idx) => (
+          {Array.from({ length: 8 }).map((_, idx) => (
             <ellipse
               key={`back-cup-${idx}`}
               cx="0"
@@ -716,13 +687,13 @@ export function StartupIntroOverlay({
               opacity="0"
               fill="#93C5FD"
               stroke="#1E40AF"
-              strokeWidth="0.85"
+              strokeWidth="0.8"
             />
           ))}
         </g>
       </svg>
 
-      {/* CAMADA FRONTAL (z-30): laços na frente da pílula com o MESMO gradiente contínuo e sombra recortada na pílula */}
+      {/* CAMADA FRONTAL (z-30): braço + Laço 1 contínuo e Laço 2 + ponta, com sombra recortada na pílula */}
       <svg
         className="pointer-events-none fixed inset-0 z-30 h-full w-full overflow-visible"
         xmlns="http://www.w3.org/2000/svg"
@@ -743,7 +714,7 @@ export function StartupIntroOverlay({
             <stop offset="100%" stopColor="#2A7FFF" />
           </linearGradient>
 
-          {/* Recorta a sombra de contato dos laços estritamente sobre a pílula (nunca cria linha escura na junção do tentáculo!) */}
+          {/* Recorta a sombra de contato estritamente sobre a pílula */}
           <clipPath id="intro-pill-shadow-clip">
             <rect
               ref={pillClipRectRef}
@@ -757,8 +728,8 @@ export function StartupIntroOverlay({
           </clipPath>
         </defs>
 
-        {/* Sombra de contato realista projetada APENAS sobre a superfície da pílula */}
-        <g clipPath="url(#intro-pill-shadow-clip)" opacity="0.45">
+        {/* Sombra de contato realista projetada APENAS sobre a pílula */}
+        <g clipPath="url(#intro-pill-shadow-clip)" opacity="0.42">
           <path
             ref={frontShadow1Ref}
             d=""
@@ -775,29 +746,30 @@ export function StartupIntroOverlay({
           />
         </g>
 
-        {/* Laço 1 e Laço 2 + ponta usando o mesmo gradiente contínuo e mesma espinha do braço */}
+        {/* Braço + Laço 1 como um único path contínuo (zero emenda na entrada da pílula!) */}
         <path ref={frontPath1Ref} d="" fill="url(#intro-unified-grad-front)" />
         <path
           ref={frontHl1Ref}
           d=""
           fill="none"
           stroke="rgba(255, 255, 255, 0.28)"
-          strokeWidth="3.0"
+          strokeWidth="3.2"
           strokeLinecap="round"
         />
 
+        {/* Laço 2 + ponta curvada (emenda invisível na crista acima da pílula) */}
         <path ref={frontPath2Ref} d="" fill="url(#intro-unified-grad-front)" />
         <path
           ref={frontHl2Ref}
           d=""
           fill="none"
-          stroke="rgba(255, 255, 255, 0.26)"
-          strokeWidth="2.5"
+          stroke="rgba(255, 255, 255, 0.28)"
+          strokeWidth="2.8"
           strokeLinecap="round"
         />
 
         <g ref={frontCupsRef}>
-          {Array.from({ length: 12 }).map((_, idx) => (
+          {Array.from({ length: 22 }).map((_, idx) => (
             <ellipse
               key={`front-cup-${idx}`}
               cx="0"

@@ -61,23 +61,190 @@ struct CreateConversationResponse {
     conversation: Option<ApiConversation>,
 }
 
-pub async fn list_api_conversations(
-    client: &reqwest::Client,
-    session: &SessionContext,
-) -> Vec<ConversationSnapshot> {
-    let Some(addr) = session.ls_address.as_deref() else {
-        return Vec::new();
-    };
-    let Some(token) = session.csrf_token.as_deref() else {
-        return Vec::new();
-    };
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct DaemonDiscoveryFile {
+    #[allow(dead_code)]
+    pid: Option<u32>,
+    http_port: Option<u16>,
+    #[allow(dead_code)]
+    https_port: Option<u16>,
+    #[serde(alias = "port")]
+    port: Option<u16>,
+    #[serde(alias = "ls_address")]
+    ls_address: Option<String>,
+    #[serde(alias = "address")]
+    address: Option<String>,
+    #[serde(alias = "csrf_token")]
+    csrf_token: Option<String>,
+    #[serde(alias = "project_id")]
+    project_id: Option<String>,
+}
 
+fn non_empty_trimmed(opt: Option<&str>) -> Option<String> {
+    opt.map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(ToOwned::to_owned)
+}
+
+fn normalize_ls_address(raw: &str) -> Option<String> {
+    let trimmed = raw
+        .trim()
+        .trim_start_matches("http://")
+        .trim_start_matches("https://")
+        .trim_end_matches('/');
+    if trimmed.is_empty() {
+        None
+    } else {
+        Some(trimmed.to_string())
+    }
+}
+
+fn parse_daemon_discovery_str(raw: &str) -> Option<SessionContext> {
+    let parsed: DaemonDiscoveryFile = serde_json::from_str(raw).ok()?;
+    let ls_address = parsed
+        .ls_address
+        .as_deref()
+        .and_then(normalize_ls_address)
+        .or_else(|| parsed.address.as_deref().and_then(normalize_ls_address))
+        .or_else(|| {
+            parsed
+                .http_port
+                .filter(|&p| p > 0)
+                .map(|p| format!("127.0.0.1:{}", p))
+        })
+        .or_else(|| {
+            parsed
+                .port
+                .filter(|&p| p > 0)
+                .map(|p| format!("127.0.0.1:{}", p))
+        })?;
+    let csrf_token = non_empty_trimmed(parsed.csrf_token.as_deref())?;
+    let project_id = non_empty_trimmed(parsed.project_id.as_deref())
+        .or_else(|| std::env::var("ANTIGRAVITY_PROJECT_ID").ok().and_then(|v| non_empty_trimmed(Some(&v))));
+
+    Some(SessionContext {
+        ls_address: Some(ls_address),
+        csrf_token: Some(csrf_token),
+        project_id,
+    })
+}
+
+fn discover_local_session_in_dir(daemon_dir: &Path) -> Option<SessionContext> {
+    let entries = std::fs::read_dir(daemon_dir).ok()?;
+    let mut candidates: Vec<(u64, bool, SessionContext)> = Vec::new();
+
+    for entry in entries.flatten() {
+        let path = entry.path();
+        if !path.is_file() {
+            continue;
+        }
+        let is_json = path
+            .extension()
+            .and_then(|e| e.to_str())
+            .map(|e| e.eq_ignore_ascii_case("json"))
+            .unwrap_or(false);
+        if !is_json {
+            continue;
+        }
+        let Ok(raw) = std::fs::read_to_string(&path) else {
+            continue;
+        };
+        let Some(ctx) = parse_daemon_discovery_str(&raw) else {
+            continue;
+        };
+        let modified_ms = std::fs::metadata(&path)
+            .and_then(|m| m.modified())
+            .ok()
+            .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
+            .map(|d| d.as_millis() as u64)
+            .unwrap_or(0);
+        let is_hub = path
+            .file_name()
+            .and_then(|n| n.to_str())
+            .map(|n| n.starts_with("hub_"))
+            .unwrap_or(false);
+        candidates.push((modified_ms, is_hub, ctx));
+    }
+
+    candidates.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| b.1.cmp(&a.1)));
+    candidates.into_iter().next().map(|(_, _, ctx)| ctx)
+}
+
+/// Descobre automaticamente a sessão ativa do servidor local do Antigravity
+/// a partir dos arquivos em `~/.gemini/antigravity/daemon/*.json` (ex.: `hub_<port>.json`),
+/// com fallback para variáveis de ambiente (`ANTIGRAVITY_LS_ADDRESS` / `ANTIGRAVITY_CSRF_TOKEN`).
+pub fn discover_local_session() -> Option<SessionContext> {
+    if let Some(home) = dirs::home_dir() {
+        let daemon_dir = home.join(".gemini").join("antigravity").join("daemon");
+        if let Some(ctx) = discover_local_session_in_dir(&daemon_dir) {
+            return Some(ctx);
+        }
+    }
+
+    let ls_address = std::env::var("ANTIGRAVITY_LS_ADDRESS")
+        .ok()
+        .and_then(|v| normalize_ls_address(&v))?;
+    let csrf_token = std::env::var("ANTIGRAVITY_CSRF_TOKEN")
+        .ok()
+        .and_then(|v| non_empty_trimmed(Some(&v)))?;
+    let project_id = std::env::var("ANTIGRAVITY_PROJECT_ID")
+        .ok()
+        .and_then(|v| non_empty_trimmed(Some(&v)));
+
+    Some(SessionContext {
+        ls_address: Some(ls_address),
+        csrf_token: Some(csrf_token),
+        project_id,
+    })
+}
+
+fn resolve_session_with(
+    session: &SessionContext,
+    fallback: impl FnOnce() -> Option<SessionContext>,
+) -> SessionContext {
+    let addr = session.ls_address.as_deref().and_then(normalize_ls_address);
+    let token = non_empty_trimmed(session.csrf_token.as_deref());
+    let project_id = non_empty_trimmed(session.project_id.as_deref());
+
+    if let (Some(addr), Some(token)) = (addr, token) {
+        return SessionContext {
+            ls_address: Some(addr),
+            csrf_token: Some(token),
+            project_id,
+        };
+    }
+
+    if let Some(discovered) = fallback() {
+        return SessionContext {
+            ls_address: discovered.ls_address,
+            csrf_token: discovered.csrf_token,
+            project_id: project_id.or(discovered.project_id),
+        };
+    }
+
+    SessionContext {
+        ls_address: session.ls_address.as_deref().and_then(normalize_ls_address),
+        csrf_token: non_empty_trimmed(session.csrf_token.as_deref()),
+        project_id,
+    }
+}
+
+fn resolve_session(session: &SessionContext) -> SessionContext {
+    resolve_session_with(session, discover_local_session)
+}
+
+async fn send_list_conversations_request(
+    client: &reqwest::Client,
+    addr: &str,
+    token: &str,
+) -> Result<Vec<ConversationSnapshot>, bool> {
     let url = format!(
         "http://{}/product.v1.ConversationService/ListConversations",
         addr
     );
 
-    let Ok(resp) = client
+    let resp = match client
         .post(&url)
         .header("Content-Type", "application/json")
         .header("Connect-Protocol-Version", "1")
@@ -88,22 +255,28 @@ pub async fn list_api_conversations(
         }))
         .send()
         .await
-    else {
-        return Vec::new();
+    {
+        Ok(r) => r,
+        Err(_) => return Err(true),
     };
 
-    if !resp.status().is_success() {
-        return Vec::new();
+    let status = resp.status();
+    if status == reqwest::StatusCode::UNAUTHORIZED || status == reqwest::StatusCode::FORBIDDEN {
+        return Err(true);
+    }
+    if !status.is_success() {
+        return Err(false);
     }
 
     let Ok(parsed) = resp.json::<ListConversationsResponse>().await else {
-        return Vec::new();
+        return Ok(Vec::new());
     };
     let Some(list) = parsed.conversations else {
-        return Vec::new();
+        return Ok(Vec::new());
     };
 
-    list.into_iter()
+    Ok(list
+        .into_iter()
         .filter_map(|c| {
             let id = c.id?;
             let summary = c
@@ -135,7 +308,43 @@ pub async fn list_api_conversations(
                 run_state,
             })
         })
-        .collect()
+        .collect())
+}
+
+pub async fn list_api_conversations(
+    client: &reqwest::Client,
+    session: &SessionContext,
+) -> Vec<ConversationSnapshot> {
+    let resolved = resolve_session(session);
+    let Some(addr) = resolved.ls_address.as_deref() else {
+        return Vec::new();
+    };
+    let Some(token) = resolved.csrf_token.as_deref() else {
+        return Vec::new();
+    };
+
+    match send_list_conversations_request(client, addr, token).await {
+        Ok(list) => list,
+        Err(should_retry_discovery) => {
+            if should_retry_discovery {
+                if let Some(fresh) = discover_local_session() {
+                    if let (Some(fresh_addr), Some(fresh_token)) =
+                        (fresh.ls_address.as_deref(), fresh.csrf_token.as_deref())
+                    {
+                        if fresh_addr != addr || fresh_token != token {
+                            if let Ok(list) =
+                                send_list_conversations_request(client, fresh_addr, fresh_token)
+                                    .await
+                            {
+                                return list;
+                            }
+                        }
+                    }
+                }
+            }
+            Vec::new()
+        }
+    }
 }
 
 pub async fn fetch_conversation(
@@ -220,61 +429,306 @@ pub async fn list_all_conversation_options(
     results
 }
 
+const MAX_INLINE_IMAGE_BYTES: u64 = 12 * 1024 * 1024;
+
+struct InlineImagePart {
+    path: String,
+    mime_type: &'static str,
+    base64_data: String,
+}
+
+fn image_mime_for_path(path: &Path) -> Option<&'static str> {
+    let ext = path.extension()?.to_str()?.to_ascii_lowercase();
+    match ext.as_str() {
+        "png" => Some("image/png"),
+        "jpg" | "jpeg" => Some("image/jpeg"),
+        "webp" => Some("image/webp"),
+        _ => None,
+    }
+}
+
+fn encode_base64(bytes: &[u8]) -> String {
+    const TABLE: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    let mut out = String::with_capacity(((bytes.len() + 2) / 3) * 4);
+    for chunk in bytes.chunks(3) {
+        let b0 = chunk[0] as u32;
+        let b1 = if chunk.len() > 1 { chunk[1] as u32 } else { 0 };
+        let b2 = if chunk.len() > 2 { chunk[2] as u32 } else { 0 };
+        let triple = (b0 << 16) | (b1 << 8) | b2;
+
+        out.push(TABLE[((triple >> 18) & 0x3F) as usize] as char);
+        out.push(TABLE[((triple >> 12) & 0x3F) as usize] as char);
+        if chunk.len() > 1 {
+            out.push(TABLE[((triple >> 6) & 0x3F) as usize] as char);
+        } else {
+            out.push('=');
+        }
+        if chunk.len() > 2 {
+            out.push(TABLE[(triple & 0x3F) as usize] as char);
+        } else {
+            out.push('=');
+        }
+    }
+    out
+}
+
+fn load_inline_images(attachments: &[String]) -> Vec<InlineImagePart> {
+    let mut images = Vec::new();
+    for raw_path in attachments {
+        let path = Path::new(raw_path);
+        let Some(mime_type) = image_mime_for_path(path) else {
+            continue;
+        };
+        let Ok(meta) = std::fs::metadata(path) else {
+            continue;
+        };
+        if !meta.is_file() || meta.len() == 0 || meta.len() > MAX_INLINE_IMAGE_BYTES {
+            continue;
+        }
+        if let Ok(bytes) = std::fs::read(path) {
+            images.push(InlineImagePart {
+                path: raw_path.clone(),
+                mime_type,
+                base64_data: encode_base64(&bytes),
+            });
+        }
+    }
+    images
+}
+
+fn build_fallback_prompt_text(text: &str, attachments: &[String]) -> String {
+    let trimmed = text.trim();
+    if attachments.is_empty() {
+        return trimmed.to_string();
+    }
+    let refs = attachments
+        .iter()
+        .map(|p| format!("[Captura de tela anexada: {}]", p))
+        .collect::<Vec<_>>()
+        .join("\n");
+    if trimmed.is_empty() {
+        format!("Analise a captura de tela anexada:\n{}", refs)
+    } else {
+        format!("{}\n\n{}", trimmed, refs)
+    }
+}
+
+fn build_create_conversation_body(
+    prompt_text: &str,
+    model: Option<&str>,
+    project_id: Option<&str>,
+    inline_images: &[InlineImagePart],
+) -> serde_json::Value {
+    let mut body = serde_json::json!({
+        "model": model.unwrap_or("flash"),
+        "tags": ["dynamic-island"],
+        "prompt": [{ "text": prompt_text }]
+    });
+
+    if !inline_images.is_empty() {
+        let media: Vec<serde_json::Value> = inline_images
+            .iter()
+            .map(|img| {
+                serde_json::json!({
+                    "mimeType": img.mime_type,
+                    "inlineData": img.base64_data,
+                    "uri": img.path
+                })
+            })
+            .collect();
+        body["media"] = serde_json::Value::Array(media);
+    }
+
+    if let Some(pid) = project_id.map(str::trim).filter(|s| !s.is_empty()) {
+        body["projectId"] = serde_json::json!(pid);
+    }
+
+    body
+}
+
+enum CreateRequestOutcome {
+    Created(String),
+    RejectedMediaPayload(reqwest::StatusCode),
+    SessionRetryableError(String),
+    FatalError(String),
+}
+
+async fn post_create_conversation(
+    client: &reqwest::Client,
+    addr: &str,
+    token: &str,
+    body: &serde_json::Value,
+    has_media: bool,
+) -> CreateRequestOutcome {
+    let url = format!(
+        "http://{}/product.v1.ConversationService/CreateConversation",
+        addr
+    );
+
+    let resp = match client
+        .post(&url)
+        .header("Content-Type", "application/json")
+        .header("Connect-Protocol-Version", "1")
+        .header("x-antigravity-csrf-token", token)
+        .json(body)
+        .send()
+        .await
+    {
+        Ok(r) => r,
+        Err(e) => {
+            return CreateRequestOutcome::SessionRetryableError(format!(
+                "Falha ao conectar ao Antigravity: {}",
+                e
+            ))
+        }
+    };
+
+    let status = resp.status();
+    if status == reqwest::StatusCode::UNAUTHORIZED || status == reqwest::StatusCode::FORBIDDEN {
+        return CreateRequestOutcome::SessionRetryableError(format!(
+            "Antigravity retornou HTTP {}",
+            status
+        ));
+    }
+
+    if has_media
+        && (status == reqwest::StatusCode::BAD_REQUEST
+            || status == reqwest::StatusCode::UNPROCESSABLE_ENTITY
+            || status == reqwest::StatusCode::PAYLOAD_TOO_LARGE)
+    {
+        return CreateRequestOutcome::RejectedMediaPayload(status);
+    }
+
+    if !status.is_success() {
+        return CreateRequestOutcome::FatalError(format!("Antigravity retornou HTTP {}", status));
+    }
+
+    match resp.json::<CreateConversationResponse>().await {
+        Ok(parsed) => CreateRequestOutcome::Created(
+            parsed
+                .conversation
+                .and_then(|c| c.id)
+                .unwrap_or_else(|| "created".to_string()),
+        ),
+        Err(e) => CreateRequestOutcome::FatalError(format!("Resposta inválida: {}", e)),
+    }
+}
+
+async fn send_create_with_media_fallback(
+    client: &reqwest::Client,
+    addr: &str,
+    token: &str,
+    project_id: Option<&str>,
+    fallback_text: &str,
+    inline_images: &[InlineImagePart],
+    model: Option<&str>,
+) -> CreateRequestOutcome {
+    if !inline_images.is_empty() {
+        let media_body =
+            build_create_conversation_body(fallback_text, model, project_id, inline_images);
+        match post_create_conversation(client, addr, token, &media_body, true).await {
+            CreateRequestOutcome::RejectedMediaPayload(_) => {
+                // Retry cleanly without inline media payload using structured text references.
+            }
+            other => return other,
+        }
+    }
+
+    let text_body = build_create_conversation_body(fallback_text, model, project_id, &[]);
+    post_create_conversation(client, addr, token, &text_body, false).await
+}
+
+pub async fn create_quick_conversation_with_attachments(
+    client: &reqwest::Client,
+    session: &SessionContext,
+    text: &str,
+    attachments: &[String],
+    model: Option<&str>,
+) -> Result<String, String> {
+    let mut cleaned_attachments: Vec<String> = Vec::new();
+    let mut seen_attachments: HashSet<String> = HashSet::new();
+    for raw in attachments {
+        let trimmed = raw.trim();
+        if !trimmed.is_empty() && seen_attachments.insert(trimmed.to_string()) {
+            cleaned_attachments.push(trimmed.to_string());
+        }
+    }
+
+    let fallback_text = build_fallback_prompt_text(text, &cleaned_attachments);
+    if fallback_text.is_empty() {
+        return Err("Digite uma mensagem ou anexe uma captura antes de enviar.".to_string());
+    }
+
+    let resolved = resolve_session(session);
+    let addr = resolved.ls_address.as_deref().ok_or_else(|| {
+        "Sessão do Antigravity ainda não detectada. Abra o Antigravity ou inicie uma conversa primeiro.".to_string()
+    })?;
+    let token = resolved
+        .csrf_token
+        .as_deref()
+        .ok_or_else(|| "Token de sessão indisponível em memória.".to_string())?;
+
+    let inline_images = load_inline_images(&cleaned_attachments);
+
+    match send_create_with_media_fallback(
+        client,
+        addr,
+        token,
+        resolved.project_id.as_deref(),
+        &fallback_text,
+        &inline_images,
+        model,
+    )
+    .await
+    {
+        CreateRequestOutcome::Created(id) => Ok(id),
+        CreateRequestOutcome::SessionRetryableError(first_err) => {
+            if let Some(fresh) = discover_local_session() {
+                if let (Some(fresh_addr), Some(fresh_token)) =
+                    (fresh.ls_address.as_deref(), fresh.csrf_token.as_deref())
+                {
+                    if fresh_addr != addr || fresh_token != token {
+                        let project_id = resolved
+                            .project_id
+                            .as_deref()
+                            .or(fresh.project_id.as_deref());
+                        return match send_create_with_media_fallback(
+                            client,
+                            fresh_addr,
+                            fresh_token,
+                            project_id,
+                            &fallback_text,
+                            &inline_images,
+                            model,
+                        )
+                        .await
+                        {
+                            CreateRequestOutcome::Created(id) => Ok(id),
+                            CreateRequestOutcome::SessionRetryableError(e)
+                            | CreateRequestOutcome::FatalError(e) => Err(e),
+                            CreateRequestOutcome::RejectedMediaPayload(status) => {
+                                Err(format!("Antigravity retornou HTTP {}", status))
+                            }
+                        };
+                    }
+                }
+            }
+            Err(first_err)
+        }
+        CreateRequestOutcome::FatalError(err) => Err(err),
+        CreateRequestOutcome::RejectedMediaPayload(status) => {
+            Err(format!("Antigravity retornou HTTP {}", status))
+        }
+    }
+}
+
 pub async fn create_quick_conversation(
     client: &reqwest::Client,
     session: &SessionContext,
     text: &str,
     model: Option<&str>,
 ) -> Result<String, String> {
-    let addr = session
-        .ls_address
-        .as_deref()
-        .ok_or_else(|| "Sessão do Antigravity ainda não detectada. Inicie ou interaja em uma conversa no Antigravity primeiro.".to_string())?;
-    let token = session
-        .csrf_token
-        .as_deref()
-        .ok_or_else(|| "Token de sessão indisponível em memória.".to_string())?;
-
-    let url = format!(
-        "http://{}/product.v1.ConversationService/CreateConversation",
-        addr
-    );
-
-    let mut body = serde_json::json!({
-        "model": model.unwrap_or("flash"),
-        "tags": ["dynamic-island"],
-        "prompt": [{ "text": text }]
-    });
-
-    if let Some(pid) = session.project_id.as_deref() {
-        if !pid.trim().is_empty() {
-            body["projectId"] = serde_json::json!(pid);
-        }
-    }
-
-    let resp = client
-        .post(&url)
-        .header("Content-Type", "application/json")
-        .header("Connect-Protocol-Version", "1")
-        .header("x-antigravity-csrf-token", token)
-        .json(&body)
-        .send()
-        .await
-        .map_err(|e| format!("Falha ao conectar ao Antigravity: {}", e))?;
-
-    if !resp.status().is_success() {
-        return Err(format!("Antigravity retornou HTTP {}", resp.status()));
-    }
-
-    let parsed: CreateConversationResponse = resp
-        .json()
-        .await
-        .map_err(|e| format!("Resposta inválida: {}", e))?;
-
-    Ok(parsed
-        .conversation
-        .and_then(|c| c.id)
-        .unwrap_or_else(|| "created".to_string()))
+    create_quick_conversation_with_attachments(client, session, text, &[], model).await
 }
 
 pub fn read_transcript_preview(conversation_id: &str) -> Option<String> {
@@ -787,4 +1241,182 @@ fn try_push_file(raw_path: &str, seen: &mut HashSet<String>, found: &mut Vec<Gen
         path: normalized,
         extension: ext,
     });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use axum::{http::StatusCode, routing::post, Json, Router};
+    use std::sync::{
+        atomic::{AtomicUsize, Ordering},
+        Arc,
+    };
+
+    #[test]
+    fn parses_hub_daemon_discovery_json() {
+        let raw = r#"{
+            "pid": 31765,
+            "httpsPort": 53874,
+            "httpPort": 53875,
+            "lsVersion": "2.40.0",
+            "csrfToken": "2c3f8489-71b0-4635-a95a-ee033a981a42"
+        }"#;
+        let ctx = parse_daemon_discovery_str(raw).expect("should parse hub json");
+        assert_eq!(ctx.ls_address.as_deref(), Some("127.0.0.1:53875"));
+        assert_eq!(
+            ctx.csrf_token.as_deref(),
+            Some("2c3f8489-71b0-4635-a95a-ee033a981a42")
+        );
+    }
+
+    #[test]
+    fn normalizes_ls_address_schemes_and_slashes() {
+        assert_eq!(
+            normalize_ls_address("http://127.0.0.1:53875/").as_deref(),
+            Some("127.0.0.1:53875")
+        );
+        assert_eq!(
+            normalize_ls_address("  127.0.0.1:9000 ").as_deref(),
+            Some("127.0.0.1:9000")
+        );
+        assert_eq!(normalize_ls_address("   "), None);
+    }
+
+    #[test]
+    fn discovers_newest_valid_file_in_daemon_dir() {
+        let temp_dir = std::env::temp_dir().join(format!(
+            "antigravity_daemon_test_{}",
+            SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&temp_dir).unwrap();
+
+        std::fs::write(
+            temp_dir.join("hub_10001.json"),
+            r#"{"httpPort": 10001, "csrfToken": "old-token"}"#,
+        )
+        .unwrap();
+        std::fs::write(temp_dir.join("broken.json"), "{invalid").unwrap();
+        std::thread::sleep(std::time::Duration::from_millis(15));
+        std::fs::write(
+            temp_dir.join("hub_10002.json"),
+            r#"{"httpPort": 10002, "csrfToken": "new-token"}"#,
+        )
+        .unwrap();
+
+        let discovered = discover_local_session_in_dir(&temp_dir).expect("should find daemon");
+        assert_eq!(discovered.ls_address.as_deref(), Some("127.0.0.1:10002"));
+        assert_eq!(discovered.csrf_token.as_deref(), Some("new-token"));
+
+        let _ = std::fs::remove_dir_all(&temp_dir);
+    }
+
+    #[test]
+    fn resolve_session_falls_back_and_preserves_project_id() {
+        let partial = SessionContext {
+            ls_address: None,
+            csrf_token: None,
+            project_id: Some("proj-123".to_string()),
+        };
+        let resolved = resolve_session_with(&partial, || {
+            Some(SessionContext {
+                ls_address: Some("127.0.0.1:53875".to_string()),
+                csrf_token: Some("tok-abc".to_string()),
+                project_id: None,
+            })
+        });
+        assert_eq!(resolved.ls_address.as_deref(), Some("127.0.0.1:53875"));
+        assert_eq!(resolved.csrf_token.as_deref(), Some("tok-abc"));
+        assert_eq!(resolved.project_id.as_deref(), Some("proj-123"));
+    }
+
+    #[test]
+    fn encodes_base64_standard_vectors() {
+        assert_eq!(encode_base64(b""), "");
+        assert_eq!(encode_base64(b"f"), "Zg==");
+        assert_eq!(encode_base64(b"fo"), "Zm8=");
+        assert_eq!(encode_base64(b"foo"), "Zm9v");
+        assert_eq!(encode_base64(b"foobar"), "Zm9vYmFy");
+    }
+
+    #[test]
+    fn builds_fallback_prompt_text_cleanly() {
+        assert_eq!(build_fallback_prompt_text("oi", &[]), "oi");
+        assert_eq!(
+            build_fallback_prompt_text("", &["/tmp/a.png".to_string()]),
+            "Analise a captura de tela anexada:\n[Captura de tela anexada: /tmp/a.png]"
+        );
+        assert_eq!(
+            build_fallback_prompt_text("veja isso", &["/tmp/a.png".to_string()]),
+            "veja isso\n\n[Captura de tela anexada: /tmp/a.png]"
+        );
+    }
+
+    #[tokio::test]
+    async fn retries_without_media_when_server_rejects_inline_image_with_400() {
+        let attempts = Arc::new(AtomicUsize::new(0));
+        let attempts_handler = attempts.clone();
+
+        let app = Router::new().route(
+            "/product.v1.ConversationService/CreateConversation",
+            post(move |Json(body): Json<serde_json::Value>| {
+                let counter = attempts_handler.clone();
+                async move {
+                    counter.fetch_add(1, Ordering::SeqCst);
+                    if body.get("media").is_some() {
+                        (
+                            StatusCode::BAD_REQUEST,
+                            Json(serde_json::json!({ "code": "invalid_argument" })),
+                        )
+                    } else {
+                        (
+                            StatusCode::OK,
+                            Json(serde_json::json!({
+                                "conversation": { "id": "conv-fallback-ok" }
+                            })),
+                        )
+                    }
+                }
+            }),
+        );
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+
+        let img_path = std::env::temp_dir().join(format!(
+            "antigravity_test_img_{}.png",
+            SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::write(&img_path, b"\x89PNG\r\n\x1a\nfake").unwrap();
+
+        let session = SessionContext {
+            ls_address: Some(addr.to_string()),
+            csrf_token: Some("test-csrf".to_string()),
+            project_id: None,
+        };
+        let client = reqwest::Client::new();
+        let cid = create_quick_conversation_with_attachments(
+            &client,
+            &session,
+            "Analise o erro",
+            &[img_path.to_string_lossy().to_string()],
+            Some("flash"),
+        )
+        .await
+        .expect("fallback retry should succeed");
+
+        assert_eq!(cid, "conv-fallback-ok");
+        assert_eq!(attempts.load(Ordering::SeqCst), 2);
+
+        server.abort();
+        let _ = std::fs::remove_file(&img_path);
+    }
 }
