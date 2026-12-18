@@ -19,11 +19,12 @@ pub fn position_top_center(window: &WebviewWindow) {
         let mon_size = monitor.size();
         let scale = monitor.scale_factor();
 
-        if let Ok(win_size) = window.outer_size() {
-            let x = mon_pos.x + ((mon_size.width as i32 - win_size.width as i32) / 2);
-            let y = mon_pos.y + (8.0 * scale) as i32;
-            let _ = window.set_position(tauri::PhysicalPosition::new(x, y));
-        }
+        // Ocupa 100% da largura do monitor principal no topo (mantendo click-through nas áreas transparentes)
+        // para que o tentáculo de abertura sempre comece exatamente na borda esquerda real da tela
+        // independentemente da resolução do monitor.
+        let target_h = (390.0 * scale) as u32;
+        let _ = window.set_size(tauri::PhysicalSize::new(mon_size.width, target_h));
+        let _ = window.set_position(tauri::PhysicalPosition::new(mon_pos.x, mon_pos.y));
     }
 }
 
@@ -86,9 +87,60 @@ pub fn get_cursor_pos() -> Option<(i32, i32)> {
     }
 }
 
+#[cfg(target_os = "macos")]
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct CGPoint {
+    x: f64,
+    y: f64,
+}
+
+#[cfg(target_os = "macos")]
+#[link(name = "CoreGraphics", kind = "framework")]
+extern "C" {
+    fn CGEventCreate(source: *const std::ffi::c_void) -> *mut std::ffi::c_void;
+    fn CGEventGetLocation(event: *const std::ffi::c_void) -> CGPoint;
+}
+
+#[cfg(target_os = "macos")]
+#[link(name = "CoreFoundation", kind = "framework")]
+extern "C" {
+    fn CFRelease(cf: *const std::ffi::c_void);
+}
+
+#[cfg(target_os = "macos")]
+pub fn get_cursor_pos_scaled(scale: f64) -> Option<(i32, i32)> {
+    unsafe {
+        let ev = CGEventCreate(std::ptr::null());
+        if ev.is_null() {
+            return None;
+        }
+        let pt = CGEventGetLocation(ev);
+        CFRelease(ev);
+        Some(((pt.x * scale) as i32, (pt.y * scale) as i32))
+    }
+}
+
+#[cfg(windows)]
+pub fn get_cursor_pos_scaled(_scale: f64) -> Option<(i32, i32)> {
+    get_cursor_pos()
+}
+
+#[cfg(not(any(windows, target_os = "macos")))]
+pub fn get_cursor_pos_scaled(_scale: f64) -> Option<(i32, i32)> {
+    None
+}
+
 #[cfg(not(windows))]
 pub fn get_cursor_pos() -> Option<(i32, i32)> {
-    None
+    #[cfg(target_os = "macos")]
+    {
+        return get_cursor_pos_scaled(1.0);
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        None
+    }
 }
 
 #[cfg(windows)]
@@ -140,7 +192,16 @@ pub fn focus_antigravity_window() -> bool {
     false
 }
 
-#[cfg(not(windows))]
+#[cfg(target_os = "macos")]
+pub fn focus_antigravity_window() -> bool {
+    std::process::Command::new("open")
+        .args(["-a", "Antigravity"])
+        .status()
+        .map(|s| s.success())
+        .unwrap_or(false)
+}
+
+#[cfg(not(any(windows, target_os = "macos")))]
 pub fn focus_antigravity_window() -> bool {
     false
 }

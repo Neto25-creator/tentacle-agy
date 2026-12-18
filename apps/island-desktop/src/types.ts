@@ -6,6 +6,13 @@ export interface GeneratedFile {
   extension: string;
 }
 
+export interface CapturedScreenshot {
+  id?: string;
+  path: string;
+  name: string;
+  dataUrl: string;
+}
+
 export interface ConversationOption {
   id: string;
   title: string;

@@ -176,10 +176,11 @@ pub async fn list_all_conversation_options(
                 .map(|s| s.status == AgentVisualState::Running)
                 .unwrap_or(false);
         let updated_at = snap.as_ref().map(|s| s.modified_ms).unwrap_or(0);
+        let resolved_title = read_annotation_title(&c.id).unwrap_or(c.title);
         seen.insert(c.id.clone());
         results.push(ConversationOption {
             id: c.id,
-            title: c.title,
+            title: resolved_title,
             is_running: running,
             updated_at,
         });
@@ -371,6 +372,47 @@ pub fn scan_transcript(selected_id: Option<&str>) -> Option<LocalTranscriptSnaps
     read_transcript_snapshot_by_id(&conversation_id)
 }
 
+/// Lê o título oficial da conversa em ~/.gemini/antigravity/annotations/<conversation_id>.pbtxt
+fn read_annotation_title(conversation_id: &str) -> Option<String> {
+    let home = dirs::home_dir()?;
+    let pbtxt_path = home
+        .join(".gemini")
+        .join("antigravity")
+        .join("annotations")
+        .join(format!("{}.pbtxt", conversation_id));
+    let content = std::fs::read_to_string(pbtxt_path).ok()?;
+    let marker = "title:\"";
+    let start = content.find(marker)? + marker.len();
+    let rest = &content[start..];
+
+    let mut out = String::new();
+    let mut chars = rest.chars();
+    while let Some(c) = chars.next() {
+        if c == '\\' {
+            if let Some(next) = chars.next() {
+                match next {
+                    '"' => out.push('"'),
+                    '\\' => out.push('\\'),
+                    'n' => out.push(' '),
+                    't' => out.push(' '),
+                    other => out.push(other),
+                }
+            }
+        } else if c == '"' {
+            break;
+        } else {
+            out.push(c);
+        }
+    }
+
+    let cleaned = out.split_whitespace().collect::<Vec<_>>().join(" ");
+    if cleaned.is_empty() {
+        None
+    } else {
+        Some(truncate_clean(&cleaned, 52))
+    }
+}
+
 pub fn read_transcript_snapshot_by_id(conversation_id: &str) -> Option<LocalTranscriptSnapshot> {
     let home = dirs::home_dir()?;
     let transcript_path = home
@@ -509,12 +551,11 @@ pub fn read_transcript_snapshot_by_id(conversation_id: &str) -> Option<LocalTran
                 }
             }
         } else if entry_type == "USER_INPUT" {
-            if last_user_text.is_none() {
-                if let Some(txt) = extract_text_from_json(&val) {
-                    let cleaned = sanitize_preview(&txt);
-                    if !cleaned.is_empty() {
-                        last_user_text = Some(truncate_clean(&cleaned, 46));
-                    }
+            if let Some(txt) = extract_text_from_json(&val) {
+                let cleaned = sanitize_preview(&txt);
+                if !cleaned.is_empty() {
+                    // Como o loop percorre de trás para frente, sobrescrever preserva o tópico inicial da conversa como fallback
+                    last_user_text = Some(truncate_clean(&cleaned, 46));
                 }
             }
             if !decided_state {
@@ -536,7 +577,10 @@ pub fn read_transcript_snapshot_by_id(conversation_id: &str) -> Option<LocalTran
         activity_label = "Executando".to_string();
     }
 
-    let title = last_user_text.unwrap_or_else(|| "Conversa ativa".to_string());
+    // Prioriza sempre o título oficial da conversa salvo nas annotations do Antigravity
+    let title = read_annotation_title(conversation_id)
+        .or(last_user_text)
+        .unwrap_or_else(|| "Conversa ativa".to_string());
     let summary = last_assistant_text.unwrap_or_else(|| match status {
         AgentVisualState::Running => format!("{} na conversa atual...", activity_label),
         AgentVisualState::WaitingUser => "O Antigravity aguarda sua resposta.".to_string(),
@@ -711,7 +755,11 @@ fn try_push_file(raw_path: &str, seen: &mut HashSet<String>, found: &mut Vec<Gen
     if found.len() >= 3 {
         return;
     }
-    let normalized = raw_path.trim().replace('/', "\\");
+    let normalized = if cfg!(windows) {
+        raw_path.trim().replace('/', "\\")
+    } else {
+        raw_path.trim().to_string()
+    };
     if normalized.len() < 4 || normalized.contains(".system_generated") {
         return;
     }

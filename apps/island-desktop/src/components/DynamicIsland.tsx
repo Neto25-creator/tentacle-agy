@@ -1,14 +1,34 @@
-import { useCallback, useEffect, useRef, useState } from "react";
-import { AnimatePresence, motion } from "framer-motion";
+import { useCallback, useEffect, useLayoutEffect, useRef, useState } from "react";
+import { AnimatePresence, motion, useAnimationControls } from "framer-motion";
 import { invoke } from "@tauri-apps/api/core";
 import { listen } from "@tauri-apps/api/event";
-import { ArrowUp, ArrowUpRight, Check, MessageSquare, ShieldCheck } from "lucide-react";
+import {
+  AlertTriangle,
+  ArrowUp,
+  ArrowUpRight,
+  Check,
+  Image as ImageIcon,
+  MessageSquare,
+  RefreshCw,
+  ShieldCheck,
+  X,
+} from "lucide-react";
 import { useIslandState } from "../hooks/useIslandState";
 import { useElapsedTimer } from "../hooks/useElapsedTimer";
 import { StatusIndicator } from "./StatusIndicator";
 import { FileAttachmentChip } from "./FileAttachmentChip";
-import { AntigravityMascot } from "./AntigravityMascot";
-import type { ConversationOption } from "../types";
+import { AntigravityMascot, type PillLevitationFrame } from "./AntigravityMascot";
+import { PillGripTentacles, PillLevitationAura } from "./MascotParticles";
+import {
+  ScreenshotCaptureOverlay,
+  createBrowserPreviewScreenshot,
+  type FlyingScreenshot,
+} from "./ScreenshotCaptureOverlay";
+import {
+  StartupIntroOverlay,
+  type IntroPillTransform,
+} from "./StartupIntroOverlay";
+import type { CapturedScreenshot, ConversationOption } from "../types";
 
 const COLLAPSED_WIDTH = 180;
 const COLLAPSED_HEIGHT = 36;
@@ -29,27 +49,139 @@ export function DynamicIsland() {
   const [sending, setSending] = useState(false);
   const [feedback, setFeedback] = useState<string | null>(null);
   const [inputFocused, setInputFocused] = useState(false);
+  const [antigravityInstalled, setAntigravityInstalled] = useState(true);
+  const [checkingAntigravity, setCheckingAntigravity] = useState(false);
   const [pluginInstalled, setPluginInstalled] = useState(true);
   const [dismissedSetup, setDismissedSetup] = useState(false);
   const [installingPlugin, setInstallingPlugin] = useState(false);
   const [chatPickerOpen, setChatPickerOpen] = useState(false);
   const [conversations, setConversations] = useState<ConversationOption[]>([]);
   const [selectedChatId, setSelectedChatId] = useState<string | null>(null);
+  const [mascotFocusTarget, setMascotFocusTarget] = useState<{ x: number; y: number } | null>(null);
+  const [typingPulse, setTypingPulse] = useState(0);
+  const [grippingPill, setGrippingPill] = useState<{ active: boolean; x: number }>({
+    active: false,
+    x: 0,
+  });
+  const [pillLevitating, setPillLevitating] = useState(false);
+  const [attachedScreenshots, setAttachedScreenshots] = useState<CapturedScreenshot[]>([]);
+  const [capturingScreen, setCapturingScreen] = useState(false);
+  const [hidingForCapture, setHidingForCapture] = useState(false);
+  const [cameraBtnHovered, setCameraBtnHovered] = useState(false);
+  const [cameraSnapKey, setCameraSnapKey] = useState(0);
+  const [flashKey, setFlashKey] = useState(0);
+  const [flyingShot, setFlyingShot] = useState<FlyingScreenshot | null>(null);
+  const [introStage, setIntroStage] = useState<"measuring" | "running" | "done">("measuring");
+  const [mascotVisible, setMascotVisible] = useState(false);
+  const [pillHomeRect, setPillHomeRect] = useState<{
+    left: number;
+    top: number;
+    width: number;
+    height: number;
+  } | null>(null);
+
+  const pillLevitateControls = useAnimationControls();
+  const pillLevitatingRef = useRef(false);
+  const introRunningRef = useRef(true);
+  const pillSlotRef = useRef<HTMLDivElement | null>(null);
+  const pendingShotRef = useRef<CapturedScreenshot | null>(null);
+  const composerRef = useRef<HTMLFormElement | null>(null);
 
   const inputRef = useRef<HTMLInputElement | null>(null);
   const hoverOpenTimer = useRef<number | null>(null);
   const hoverCloseTimer = useRef<number | null>(null);
 
-  // Verifica se o plugin de integração já está configurado no Antigravity do usuário
-  useEffect(() => {
-    invoke<boolean>("check_plugin_installed")
-      .then((installed) => {
-        setPluginInstalled(installed);
-        if (!installed) {
+  // Mede a posição original da pílula na abertura e inicia a animação de entrada com o tentáculo
+  useLayoutEffect(() => {
+    const prefersReduced =
+      typeof window !== "undefined" &&
+      window.matchMedia("(prefers-reduced-motion: reduce)").matches;
+
+    if (prefersReduced) {
+      introRunningRef.current = false;
+      setMascotVisible(true);
+      setIntroStage("done");
+      return;
+    }
+
+    const slot = pillSlotRef.current;
+    if (!slot) {
+      introRunningRef.current = false;
+      setMascotVisible(true);
+      setIntroStage("done");
+      return;
+    }
+
+    const rect = slot.getBoundingClientRect();
+    pillLevitateControls.set({
+      x: -(rect.left + rect.width + 46),
+      y: 0,
+      rotate: -7,
+      scaleX: 1,
+      scaleY: 1,
+    });
+    setPillHomeRect({
+      left: rect.left,
+      top: rect.top,
+      width: rect.width,
+      height: rect.height,
+    });
+    introRunningRef.current = true;
+    setIntroStage("running");
+  }, [pillLevitateControls]);
+
+  const handleIntroPillTransform = useCallback(
+    (t: IntroPillTransform) => {
+      pillLevitateControls.set({
+        x: t.x,
+        y: t.y,
+        rotate: t.rotate,
+        scaleX: t.scaleX,
+        scaleY: t.scaleY,
+      });
+    },
+    [pillLevitateControls],
+  );
+
+  const handleIntroRevealMascot = useCallback(() => {
+    setMascotVisible(true);
+  }, []);
+
+  // Verifica se o Antigravity e o plugin de integração estão instalados no computador do usuário
+  const verifyAntigravityInstalled = useCallback(async (expandIfMissing: boolean) => {
+    setCheckingAntigravity(true);
+    try {
+      const agyFound = await invoke<boolean>("check_antigravity_installed");
+      setAntigravityInstalled(agyFound);
+      if (!agyFound) {
+        if (expandIfMissing && !introRunningRef.current) {
           setExpanded(true);
         }
-      })
-      .catch(() => {});
+        return false;
+      }
+      const installed = await invoke<boolean>("check_plugin_installed");
+      setPluginInstalled(installed);
+      if (!installed && expandIfMissing && !introRunningRef.current) {
+        setExpanded(true);
+      }
+      return true;
+    } catch {
+      return true;
+    } finally {
+      setCheckingAntigravity(false);
+    }
+  }, []);
+
+  const handleIntroComplete = useCallback(() => {
+    introRunningRef.current = false;
+    pillLevitateControls.set({ x: 0, y: 0, rotate: 0, scaleX: 1, scaleY: 1 });
+    setIntroStage("done");
+    setMascotVisible(true);
+    void verifyAntigravityInstalled(true);
+  }, [pillLevitateControls, verifyAntigravityInstalled]);
+
+  useEffect(() => {
+    void verifyAntigravityInstalled(false);
 
     const unlistenPlugin = listen<boolean>("plugin-installed", () => {
       setPluginInstalled(true);
@@ -60,7 +192,7 @@ export function DynamicIsland() {
     return () => {
       unlistenPlugin.then((fn) => fn()).catch(() => {});
     };
-  }, []);
+  }, [verifyAntigravityInstalled]);
 
   const clearTimers = () => {
     if (hoverOpenTimer.current) {
@@ -74,14 +206,17 @@ export function DynamicIsland() {
   };
 
   const hasFiles = (island.generatedFiles?.length ?? 0) > 0;
-  const expandedHeight = hasFiles ? EXPANDED_WITH_FILES_HEIGHT : EXPANDED_BASE_HEIGHT;
+  const hasAttachments = attachedScreenshots.length > 0;
+  const expandedHeight =
+    (hasFiles ? EXPANDED_WITH_FILES_HEIGHT : EXPANDED_BASE_HEIGHT) +
+    (hasAttachments ? 46 : 0);
 
-  // Sincroniza hitbox (pílula + mascote ao lado direito) com a camada Win32
+  // Sincroniza hitbox (mascote ao lado esquerdo + pílula) com a camada Win32
   useEffect(() => {
     invoke("set_ui_hitbox", {
       expanded,
-      width: (expanded ? EXPANDED_WIDTH : COLLAPSED_WIDTH) + MASCOT_EXTRA_WIDTH,
-      height: expanded ? expandedHeight : 44,
+      width: (expanded ? EXPANDED_WIDTH : COLLAPSED_WIDTH) + (expanded ? MASCOT_EXTRA_WIDTH + 22 : MASCOT_EXTRA_WIDTH),
+      height: expanded ? expandedHeight + 36 : 78,
     }).catch(() => {});
   }, [expanded, expandedHeight]);
 
@@ -94,11 +229,56 @@ export function DynamicIsland() {
     }, 90);
   }, []);
 
+  const handleGrippingChange = useCallback((active: boolean, x: number) => {
+    setGrippingPill({ active, x });
+  }, []);
+
+  const handlePillLevitate = useCallback(
+    (frame: PillLevitationFrame) => {
+      if (frame.phase === "levitating") {
+        if (!pillLevitatingRef.current) {
+          pillLevitatingRef.current = true;
+          setPillLevitating(true);
+        }
+        pillLevitateControls.set({
+          x: frame.x,
+          y: frame.y,
+          rotate: frame.rotate,
+          scaleX: 1,
+          scaleY: 1,
+        });
+      } else if (frame.phase === "dropping") {
+        pillLevitatingRef.current = false;
+        setPillLevitating(false);
+        void pillLevitateControls.start({
+          x: [frame.x, frame.x * 0.32, 0, 0, 0],
+          y: [frame.y, 0, -5.5, 0, 0],
+          rotate: [frame.rotate, -frame.rotate * 0.22, 0.8, 0, 0],
+          scaleX: [1, 1.045, 0.985, 1.01, 1],
+          scaleY: [1, 0.92, 1.03, 0.99, 1],
+          transition: {
+            duration: 0.56,
+            times: [0, 0.42, 0.68, 0.86, 1],
+            ease: [[0.55, 0.055, 0.675, 0.19], "easeOut", "easeIn", "easeOut"],
+          },
+        });
+      } else {
+        if (pillLevitatingRef.current) {
+          pillLevitatingRef.current = false;
+          setPillLevitating(false);
+        }
+      }
+    },
+    [pillLevitateControls],
+  );
+
   const collapse = useCallback(() => {
     clearTimers();
     setExpanded(false);
     setInputFocused(false);
     setChatPickerOpen(false);
+    setCameraBtnHovered(false);
+    setMascotFocusTarget(null);
     setFeedback(null);
   }, []);
 
@@ -148,7 +328,7 @@ export function DynamicIsland() {
 
   const handleMouseEnter = () => {
     clearTimers();
-    if (!expanded) {
+    if (!expanded && !pillLevitatingRef.current && !introRunningRef.current) {
       hoverOpenTimer.current = window.setTimeout(() => {
         setExpanded(true);
       }, 180);
@@ -157,9 +337,11 @@ export function DynamicIsland() {
 
   const handleMouseLeave = () => {
     clearTimers();
-    if (expanded && !inputFocused) {
+    if (expanded && !inputFocused && !capturingScreen) {
       hoverCloseTimer.current = window.setTimeout(() => {
         setExpanded(false);
+        setCameraBtnHovered(false);
+        setMascotFocusTarget(null);
         setFeedback(null);
       }, 300);
     }
@@ -173,17 +355,94 @@ export function DynamicIsland() {
     }
   };
 
+  const handleFlyingComplete = useCallback((id: string) => {
+    const shot = pendingShotRef.current;
+    if (shot && (shot.id === id || !shot.id)) {
+      setAttachedScreenshots((prev) => [...prev.slice(-2), { ...shot, id }]);
+      pendingShotRef.current = null;
+      setFeedback("Captura de tela anexada ao chat");
+      window.setTimeout(() => setFeedback(null), 2600);
+    }
+    setFlyingShot(null);
+    setCapturingScreen(false);
+    window.setTimeout(() => {
+      inputRef.current?.focus();
+    }, 40);
+  }, []);
+
+  const handleCaptureScreenshot = async () => {
+    if (capturingScreen) return;
+
+    clearTimers();
+    setCapturingScreen(true);
+    setFeedback(null);
+    setExpanded(true);
+
+    // 1. Mascote aperta o obturador e dispara o flash saindo da câmera fotográfica
+    setCameraSnapKey((k) => k + 1);
+    await new Promise((r) => window.setTimeout(r, 95));
+
+    const isTauriEnv =
+      typeof window !== "undefined" && "__TAURI_INTERNALS__" in window;
+
+    let shot: CapturedScreenshot;
+    if (isTauriEnv) {
+      // No app nativo, o Rust oculta e restaura a janela instantaneamente sem zerar a opacidade do React
+      try {
+        const nativeShot = await invoke<CapturedScreenshot>("capture_screen");
+        shot = { ...nativeShot, id: `shot-${Date.now()}` };
+      } catch {
+        shot = createBrowserPreviewScreenshot();
+      }
+    } else {
+      // No preview web, simula brevemente o ocultamento da pílula
+      setHidingForCapture(true);
+      await new Promise((r) => window.setTimeout(r, 75));
+      shot = createBrowserPreviewScreenshot();
+      setHidingForCapture(false);
+    }
+
+    // 2. Dispara a piscada fotográfica sincronizada com a imagem já pronta (~20 KB)
+    setFlashKey((k) => k + 1);
+
+    // 3. Lança a foto capturada voando em arco até o input de mensagem
+    await new Promise((r) => window.setTimeout(r, 120));
+    const rect = composerRef.current?.getBoundingClientRect();
+    const targetX = rect ? rect.left + 44 : window.innerWidth / 2;
+    const targetY = rect ? rect.top + rect.height / 2 : 210;
+    const shotId = shot.id || `shot-${Date.now()}`;
+    pendingShotRef.current = { ...shot, id: shotId };
+    setFlyingShot({
+      id: shotId,
+      dataUrl: shot.dataUrl,
+      targetX,
+      targetY,
+    });
+  };
+
+  const handleRemoveScreenshot = (id: string) => {
+    setAttachedScreenshots((prev) => prev.filter((item) => item.id !== id));
+  };
+
   const handleSend = async (e?: React.FormEvent) => {
     e?.preventDefault();
     const text = promptText.trim();
-    if (!text || sending) return;
+    if ((!text && attachedScreenshots.length === 0) || sending) return;
 
     setSending(true);
     setFeedback(null);
     try {
-      await invoke("send_quick_prompt", { text });
+      await invoke("send_quick_prompt", {
+        text,
+        attachments: attachedScreenshots.map((s) => s.path),
+      });
       setPromptText("");
-      setFeedback("Tarefa enviada ao Antigravity");
+      setAttachedScreenshots([]);
+      setFeedback(
+        attachedScreenshots.length > 0
+          ? "Mensagem com captura enviada ao Antigravity"
+          : "Tarefa enviada ao Antigravity",
+      );
       window.setTimeout(() => setFeedback(null), 2500);
     } catch (err) {
       setFeedback(typeof err === "string" ? err : "Não foi possível enviar.");
@@ -205,16 +464,36 @@ export function DynamicIsland() {
     }
   };
 
+  const trackInputCursor = (text: string, caretPos?: number | null) => {
+    const pos = typeof caretPos === "number" ? caretPos : text.length;
+    const progress = Math.min(1, pos / 26);
+    setMascotFocusTarget({
+      x: 0.42 + progress * 0.58,
+      y: 0.82,
+    });
+  };
+
+  const trackMenuItem = (index: number, total: number) => {
+    const ratio = total <= 1 ? 0.25 : index / (total - 1);
+    setMascotFocusTarget({
+      x: 0.78,
+      y: -0.1 + ratio * 0.68,
+    });
+  };
+
   const handleToggleChatPicker = async () => {
     const next = !chatPickerOpen;
     setChatPickerOpen(next);
     if (next) {
+      setMascotFocusTarget({ x: 0.78, y: 0.15 });
       try {
         const list = await invoke<ConversationOption[]>("list_conversations");
         setConversations(list);
       } catch {
         setConversations([]);
       }
+    } else if (!inputFocused) {
+      setMascotFocusTarget(null);
     }
   };
 
@@ -251,22 +530,88 @@ export function DynamicIsland() {
     }
   };
 
-  const pillLabel =
-    island.status === "running"
+  const pillLabel = !antigravityInstalled
+    ? "Instale o Antigravity"
+    : island.status === "running"
       ? island.activityLabel || "Pensando"
       : island.status === "waiting_user"
         ? "Aguardando você"
         : "Pronto";
 
-  const canSend = !sending && promptText.trim().length > 0;
+  const canSend =
+    !sending && (promptText.trim().length > 0 || attachedScreenshots.length > 0);
 
   return (
     <div
-      className="w-full h-full flex items-start justify-center pt-[6px] pointer-events-none"
+      className="w-full h-full flex items-start justify-center pt-[40px] pointer-events-none"
       onContextMenu={(e) => e.preventDefault()}
     >
-      <div className="flex items-start gap-3 pointer-events-none">
+      <ScreenshotCaptureOverlay
+        flashKey={flashKey}
+        flyingShot={flyingShot}
+        onFlyingComplete={handleFlyingComplete}
+      />
+
+      <StartupIntroOverlay
+        active={introStage === "running"}
+        pillHomeRect={pillHomeRect}
+        onPillTransform={handleIntroPillTransform}
+        onRevealMascot={handleIntroRevealMascot}
+        onComplete={handleIntroComplete}
+      />
+
+      <div
+        className={`relative flex items-start gap-3 pointer-events-none transition-opacity duration-75 ${
+          hidingForCapture ? "opacity-0" : "opacity-100"
+        }`}
+      >
+        {/* Mascote animado do Antigravity (só surge ao final da animação de abertura do tentáculo) */}
         <motion.div
+          initial={false}
+          animate={
+            mascotVisible
+              ? { opacity: 1, x: 0, y: 0, scale: 1, rotate: 0 }
+              : { opacity: 0, x: -56, y: 14, scale: 0.35, rotate: -18 }
+          }
+          transition={{
+            type: "spring",
+            stiffness: 250,
+            damping: 19,
+            opacity: { duration: 0.28, ease: "easeOut" },
+          }}
+          className={mascotVisible ? "pointer-events-none" : "pointer-events-none"}
+        >
+          <AntigravityMascot
+            onRightMouseDown={handleMouseDown}
+            pillWidth={expanded ? EXPANDED_WIDTH : COLLAPSED_WIDTH}
+            isPillExpanded={expanded}
+            focusTarget={mascotFocusTarget}
+            typingPulse={typingPulse}
+            cameraReady={cameraBtnHovered || capturingScreen}
+            cameraSnapKey={cameraSnapKey}
+            onGrippingChange={handleGrippingChange}
+            onPillLevitate={handlePillLevitate}
+            status={island.status}
+            activityLabel={island.activityLabel}
+          />
+        </motion.div>
+
+        {/* Dois tentáculos "segurando" a borda superior direita da pílula (camada z-20 na frente da pílula) */}
+        <PillGripTentacles active={grippingPill.active} x={grippingPill.x} />
+
+        {/* Slot fixo de referência para medir a posição inicial da pílula na abertura */}
+        <div ref={pillSlotRef} className="relative z-10 pointer-events-none">
+          {/* Wrapper de levitação Antigravity e transporte inicial da pílula */}
+          <motion.div
+            animate={pillLevitateControls}
+            style={{
+              transformOrigin: "center center",
+              opacity: introStage === "measuring" ? 0 : 1,
+            }}
+            className="relative pointer-events-none"
+          >
+            <PillLevitationAura active={pillLevitating} />
+            <motion.div
         initial={false}
         animate={{
           width: expanded ? EXPANDED_WIDTH : COLLAPSED_WIDTH,
@@ -291,9 +636,9 @@ export function DynamicIsland() {
         onMouseDown={handleMouseDown}
         onContextMenu={(e) => e.preventDefault()}
         onClick={(e) => {
-          if (e.button === 0 && !expanded) openAndFocus();
+          if (e.button === 0 && !expanded && !introRunningRef.current) openAndFocus();
         }}
-        className={`island-surface ${expanded ? "is-expanded" : ""} pointer-events-auto overflow-hidden cursor-pointer select-none`}
+        className={`island-surface relative z-10 ${expanded ? "is-expanded" : ""} pointer-events-auto overflow-hidden cursor-pointer select-none`}
       >
         <AnimatePresence mode="wait" initial={false}>
           {!expanded ? (
@@ -305,7 +650,7 @@ export function DynamicIsland() {
               className="h-[36px] px-4 flex items-center justify-between gap-2.5"
             >
               <div className="flex items-center gap-2.5 min-w-0">
-                <StatusIndicator status={island.status} />
+                <StatusIndicator status={!antigravityInstalled ? "waiting_user" : island.status} />
                 <span className="text-[12.5px] font-medium tracking-tight agy-text truncate">
                   {pillLabel}
                 </span>
@@ -332,7 +677,7 @@ export function DynamicIsland() {
               {/* Cabeçalho estilo Antigravity */}
               <div className="flex items-center justify-between gap-2 px-0.5">
                 <div className="flex items-center gap-2 min-w-0">
-                  <StatusIndicator status={island.status} />
+                  <StatusIndicator status={!antigravityInstalled ? "waiting_user" : island.status} />
                   <h1 className="text-[13px] font-medium agy-text truncate">
                     {island.title}
                   </h1>
@@ -347,6 +692,10 @@ export function DynamicIsland() {
                   <button
                     type="button"
                     onClick={handleToggleChatPicker}
+                    onMouseEnter={() => setMascotFocusTarget({ x: 0.86, y: -0.32 })}
+                    onMouseLeave={() => {
+                      if (!inputFocused && !chatPickerOpen) setMascotFocusTarget(null);
+                    }}
                     title="Selecionar conversa do Antigravity"
                     className={`h-6 w-6 rounded-lg flex items-center justify-center transition-colors ${
                       chatPickerOpen
@@ -360,6 +709,10 @@ export function DynamicIsland() {
                   <button
                     type="button"
                     onClick={handleOpenAntigravity}
+                    onMouseEnter={() => setMascotFocusTarget({ x: 0.96, y: -0.32 })}
+                    onMouseLeave={() => {
+                      if (!inputFocused && !chatPickerOpen) setMascotFocusTarget(null);
+                    }}
                     className="flex items-center gap-1 px-2.5 py-1 rounded-lg text-[11.5px] font-medium agy-btn"
                   >
                     <span>Abrir</span>
@@ -368,11 +721,44 @@ export function DynamicIsland() {
                 </div>
               </div>
 
-              {chatPickerOpen ? (
-                <div className="agy-panel rounded-2xl p-2 flex flex-col gap-1 max-h-[146px] overflow-y-auto">
+              {!antigravityInstalled ? (
+                <div className="agy-panel rounded-2xl p-3.5 flex flex-col gap-2.5">
+                  <div className="flex items-start gap-2.5">
+                    <AlertTriangle className="w-4 h-4 text-amber-400 shrink-0 mt-0.5" />
+                    <div className="flex flex-col gap-1">
+                      <span className="text-[12.5px] font-medium agy-text">
+                        Antigravity não encontrado
+                      </span>
+                      <p className="text-[11.5px] leading-relaxed agy-text-muted">
+                        O Antigravity deve estar instalado neste computador para o Tentacle sincronizar suas conversas e tarefas em tempo real.
+                      </p>
+                    </div>
+                  </div>
+                  <div className="flex items-center justify-end gap-2 pt-0.5">
+                    <button
+                      type="button"
+                      disabled={checkingAntigravity}
+                      onClick={() => void verifyAntigravityInstalled(true)}
+                      className="flex items-center gap-1.5 px-3 py-1.5 rounded-lg text-[11.5px] font-medium bg-[#2F71E3] hover:bg-[#2560c7] text-white transition-colors disabled:opacity-50"
+                    >
+                      <RefreshCw className={`w-3 h-3 ${checkingAntigravity ? "animate-spin" : ""}`} />
+                      <span>{checkingAntigravity ? "Verificando..." : "Verificar novamente"}</span>
+                    </button>
+                  </div>
+                </div>
+              ) : chatPickerOpen ? (
+                <div
+                  className="agy-panel rounded-2xl p-2 flex flex-col gap-1 max-h-[146px] overflow-y-auto"
+                  onMouseLeave={() => setMascotFocusTarget({ x: 0.78, y: 0.15 })}
+                >
                   <button
                     type="button"
-                    onClick={() => handleSelectChat(null)}
+                    onClick={() => {
+                      trackMenuItem(0, conversations.length + 1);
+                      void handleSelectChat(null);
+                    }}
+                    onMouseEnter={() => trackMenuItem(0, conversations.length + 1)}
+                    onFocus={() => trackMenuItem(0, conversations.length + 1)}
                     className="w-full px-2.5 py-1.5 rounded-xl flex items-center justify-between gap-2 text-left hover:bg-white/5 transition-colors"
                   >
                     <span className="text-[12px] font-medium agy-text truncate">
@@ -383,13 +769,18 @@ export function DynamicIsland() {
                     )}
                   </button>
 
-                  {conversations.map((conv) => {
+                  {conversations.map((conv, idx) => {
                     const isSelected = selectedChatId === conv.id;
                     return (
                       <button
                         key={conv.id}
                         type="button"
-                        onClick={() => handleSelectChat(conv.id)}
+                        onClick={() => {
+                          trackMenuItem(idx + 1, conversations.length + 1);
+                          void handleSelectChat(conv.id);
+                        }}
+                        onMouseEnter={() => trackMenuItem(idx + 1, conversations.length + 1)}
+                        onFocus={() => trackMenuItem(idx + 1, conversations.length + 1)}
                         className="w-full px-2.5 py-1.5 rounded-xl flex items-center justify-between gap-2 text-left hover:bg-white/5 transition-colors"
                       >
                         <div className="flex items-center gap-2 min-w-0">
@@ -466,33 +857,115 @@ export function DynamicIsland() {
                     )}
                   </div>
 
-                  {/* Composer estilo Antigravity com botão azul #2F71E3 */}
+                  {/* Composer estilo Antigravity com captura de tela à esquerda e botão azul #2F71E3 */}
                   <form
+                    ref={composerRef}
                     onSubmit={handleSend}
-                    className="agy-composer rounded-2xl pl-3.5 pr-1.5 py-1.5 flex items-center gap-2"
+                    className="agy-composer rounded-2xl px-1.5 py-1.5 flex flex-col gap-1.5"
                   >
-                    <input
-                      ref={inputRef}
-                      type="text"
-                      value={promptText}
-                      onChange={(e) => setPromptText(e.target.value)}
-                      onFocus={() => setInputFocused(true)}
-                      onBlur={() => setInputFocused(false)}
-                      placeholder="Peça algo ao Antigravity..."
-                      className="flex-1 bg-transparent text-[12.5px] agy-text placeholder:text-zinc-500 focus:outline-none"
-                    />
-                    <button
-                      type="submit"
-                      disabled={!canSend}
-                      className={`h-7 w-7 shrink-0 rounded-full flex items-center justify-center text-white transition-all ${
-                        canSend
-                          ? "bg-[#2F71E3] hover:bg-[#2560c7] cursor-pointer"
-                          : "bg-[#2F71E3]/40 opacity-65 cursor-not-allowed"
-                      }`}
-                      title="Enviar (Enter)"
-                    >
-                      <ArrowUp className="w-4 h-4 stroke-[2.25]" />
-                    </button>
+                    <AnimatePresence initial={false}>
+                      {attachedScreenshots.length > 0 && (
+                        <motion.div
+                          initial={{ opacity: 0, height: 0 }}
+                          animate={{ opacity: 1, height: "auto" }}
+                          exit={{ opacity: 0, height: 0 }}
+                          transition={{ duration: 0.2, ease: EASE_OUT }}
+                          className="flex items-center gap-1.5 px-1 pt-0.5 overflow-x-auto"
+                        >
+                          {attachedScreenshots.map((shot) => (
+                            <motion.div
+                              key={shot.id ?? shot.path}
+                              initial={{ scale: 0.72, opacity: 0 }}
+                              animate={{ scale: 1, opacity: 1 }}
+                              exit={{ scale: 0.72, opacity: 0 }}
+                              transition={{ type: "spring", stiffness: 380, damping: 22 }}
+                              className="relative group h-8 w-12 shrink-0 rounded-lg overflow-hidden border border-white/15 bg-black/40"
+                            >
+                              <img
+                                src={shot.dataUrl}
+                                alt={shot.name}
+                                className="h-full w-full object-cover"
+                              />
+                              <button
+                                type="button"
+                                onClick={() => handleRemoveScreenshot(shot.id ?? shot.path)}
+                                title="Remover captura"
+                                aria-label="Remover captura"
+                                className="absolute right-0.5 top-0.5 h-3.5 w-3.5 rounded-full bg-black/80 text-white flex items-center justify-center opacity-85 hover:opacity-100 transition-opacity"
+                              >
+                                <X className="w-2.5 h-2.5" />
+                              </button>
+                            </motion.div>
+                          ))}
+                        </motion.div>
+                      )}
+                    </AnimatePresence>
+
+                    <div className="flex items-center gap-2">
+                      {/* Ícone redondo de imagem à esquerda do input para capturar a tela */}
+                      <button
+                        type="button"
+                        disabled={capturingScreen}
+                        onClick={handleCaptureScreenshot}
+                        onMouseEnter={() => {
+                          setCameraBtnHovered(true);
+                          setMascotFocusTarget({ x: 0.15, y: 0.25 });
+                        }}
+                        onMouseLeave={() => {
+                          setCameraBtnHovered(false);
+                          if (!inputFocused && !chatPickerOpen) setMascotFocusTarget(null);
+                        }}
+                        title="Capturar tela atual (ignora a pílula)"
+                        aria-label="Capturar tela atual"
+                        className={`h-7 w-7 shrink-0 rounded-full flex items-center justify-center agy-btn transition-all ${
+                          capturingScreen
+                            ? "opacity-50 cursor-wait scale-95"
+                            : "cursor-pointer hover:scale-105"
+                        }`}
+                      >
+                        <ImageIcon className="w-3.5 h-3.5 agy-text-secondary" />
+                      </button>
+
+                      <input
+                        ref={inputRef}
+                        type="text"
+                        value={promptText}
+                        onChange={(e) => {
+                          setPromptText(e.target.value);
+                          trackInputCursor(e.target.value, e.target.selectionStart);
+                          setTypingPulse((n) => n + 1);
+                        }}
+                        onKeyUp={(e) =>
+                          trackInputCursor(
+                            e.currentTarget.value,
+                            e.currentTarget.selectionStart,
+                          )
+                        }
+                        onFocus={(e) => {
+                          setInputFocused(true);
+                          trackInputCursor(e.target.value, e.target.selectionStart);
+                        }}
+                        onBlur={() => {
+                          setInputFocused(false);
+                          if (!chatPickerOpen) setMascotFocusTarget(null);
+                        }}
+                        placeholder="Peça algo ao Antigravity..."
+                        className="flex-1 min-w-0 bg-transparent text-[12.5px] agy-text placeholder:text-zinc-500 focus:outline-none"
+                      />
+
+                      <button
+                        type="submit"
+                        disabled={!canSend}
+                        className={`h-7 w-7 shrink-0 rounded-full flex items-center justify-center text-white transition-all ${
+                          canSend
+                            ? "bg-[#2F71E3] hover:bg-[#2560c7] cursor-pointer"
+                            : "bg-[#2F71E3]/40 opacity-65 cursor-not-allowed"
+                        }`}
+                        title="Enviar (Enter)"
+                      >
+                        <ArrowUp className="w-4 h-4 stroke-[2.25]" />
+                      </button>
+                    </div>
                   </form>
                 </>
               )}
@@ -511,11 +984,8 @@ export function DynamicIsland() {
             </motion.div>
           )}
         </AnimatePresence>
-        </motion.div>
-
-        {/* Mascote animado do Antigravity alinhado ao lado direito da pílula */}
-        <div className="pt-[0px] pointer-events-none">
-          <AntigravityMascot onRightMouseDown={handleMouseDown} />
+            </motion.div>
+          </motion.div>
         </div>
       </div>
     </div>

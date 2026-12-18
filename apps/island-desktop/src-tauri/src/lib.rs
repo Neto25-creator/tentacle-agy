@@ -58,16 +58,224 @@ async fn focus_island(app: tauri::AppHandle) -> Result<(), String> {
     Ok(())
 }
 
+#[derive(serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+struct CapturedScreenshot {
+    path: String,
+    name: String,
+    data_url: String,
+}
+
+fn encode_base64(bytes: &[u8]) -> String {
+    const TABLE: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    let mut out = String::with_capacity(((bytes.len() + 2) / 3) * 4);
+    for chunk in bytes.chunks(3) {
+        let b0 = chunk[0] as u32;
+        let b1 = if chunk.len() > 1 { chunk[1] as u32 } else { 0 };
+        let b2 = if chunk.len() > 2 { chunk[2] as u32 } else { 0 };
+        let triple = (b0 << 16) | (b1 << 8) | b2;
+
+        out.push(TABLE[((triple >> 18) & 0x3F) as usize] as char);
+        out.push(TABLE[((triple >> 12) & 0x3F) as usize] as char);
+        if chunk.len() > 1 {
+            out.push(TABLE[((triple >> 6) & 0x3F) as usize] as char);
+        } else {
+            out.push('=');
+        }
+        if chunk.len() > 2 {
+            out.push(TABLE[(triple & 0x3F) as usize] as char);
+        } else {
+            out.push('=');
+        }
+    }
+    out
+}
+
+#[tauri::command]
+async fn capture_screen(app: tauri::AppHandle) -> Result<CapturedScreenshot, String> {
+    let window = app.get_webview_window("main");
+
+    let dir = std::env::temp_dir().join("octopus-agy-screenshots");
+    let _ = std::fs::create_dir_all(&dir);
+    let ts = now_ms();
+    let name = format!("screenshot-{}.png", ts);
+    let out_path = dir.join(&name);
+    let out_str = out_path.to_string_lossy().to_string();
+    let thumb_path = dir.join(format!("thumb-{}.jpg", ts));
+    let thumb_str = thumb_path.to_string_lossy().to_string();
+
+    // 1. Oculta a janela pelo menor tempo possível (~30ms + captura) para ignorar a pílula
+    if let Some(ref w) = window {
+        win32::set_window_visible_no_focus(w, false);
+    }
+    tokio::time::sleep(Duration::from_millis(30)).await;
+
+    let capture_res: Result<(), String> = {
+        #[cfg(windows)]
+        {
+            use std::os::windows::process::CommandExt;
+            const CREATE_NO_WINDOW: u32 = 0x08000000;
+            let escaped = out_str.replace('\'', "''");
+            let ps_script = format!(
+                "Add-Type -AssemblyName System.Windows.Forms,System.Drawing; \
+                 $b = [System.Windows.Forms.Screen]::PrimaryScreen.Bounds; \
+                 $bmp = New-Object System.Drawing.Bitmap($b.Width, $b.Height); \
+                 $g = [System.Drawing.Graphics]::FromImage($bmp); \
+                 $g.CopyFromScreen($b.Location, [System.Drawing.Point]::Empty, $b.Size); \
+                 $bmp.Save('{}', [System.Drawing.Imaging.ImageFormat]::Png); \
+                 $g.Dispose(); $bmp.Dispose();",
+                escaped
+            );
+            std::process::Command::new("powershell")
+                .args(["-NoProfile", "-WindowStyle", "Hidden", "-Command", &ps_script])
+                .creation_flags(CREATE_NO_WINDOW)
+                .status()
+                .map_err(|e| format!("Falha ao capturar tela: {}", e))
+                .and_then(|s| {
+                    if s.success() {
+                        Ok(())
+                    } else {
+                        Err("Erro ao salvar captura de tela no Windows.".to_string())
+                    }
+                })
+        }
+
+        #[cfg(target_os = "macos")]
+        {
+            std::process::Command::new("screencapture")
+                .args(["-x", &out_str])
+                .status()
+                .map_err(|e| format!("Falha ao capturar tela: {}", e))
+                .and_then(|s| {
+                    if s.success() {
+                        Ok(())
+                    } else {
+                        Err("Erro ao salvar captura de tela no macOS.".to_string())
+                    }
+                })
+        }
+
+        #[cfg(not(any(windows, target_os = "macos")))]
+        {
+            Err("Captura de tela nativa não suportada neste sistema operacional.".to_string())
+        }
+    };
+
+    // 2. Restaura IMEDIATAMENTE a janela antes de gerar a miniatura leve (evita o app sumir durante o encoding)
+    if let Some(ref w) = window {
+        win32::set_window_visible_no_focus(w, true);
+        let _ = w.set_focus();
+    }
+
+    capture_res?;
+
+    // 3. Gera miniatura JPEG leve (~20 KB em vez de 15 MB) para animação instantânea no IPC, mantendo o PNG full-res em `path`
+    let mut used_thumb = false;
+    #[cfg(target_os = "macos")]
+    {
+        if let Ok(status) = std::process::Command::new("sips")
+            .args([
+                "-Z",
+                "480",
+                "-s",
+                "format",
+                "jpeg",
+                "-s",
+                "formatOptions",
+                "75",
+                &out_str,
+                "--out",
+                &thumb_str,
+            ])
+            .output()
+        {
+            if status.status.success() && thumb_path.is_file() {
+                used_thumb = true;
+            }
+        }
+    }
+
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        const CREATE_NO_WINDOW: u32 = 0x08000000;
+        let esc_in = out_str.replace('\'', "''");
+        let esc_out = thumb_str.replace('\'', "''");
+        let ps_thumb = format!(
+            "Add-Type -AssemblyName System.Drawing; \
+             $src = [System.Drawing.Image]::FromFile('{}'); \
+             $w = 480; $h = [int]($src.Height * ($w / $src.Width)); \
+             $dst = New-Object System.Drawing.Bitmap($w, $h); \
+             $g = [System.Drawing.Graphics]::FromImage($dst); \
+             $g.DrawImage($src, 0, 0, $w, $h); \
+             $dst.Save('{}', [System.Drawing.Imaging.ImageFormat]::Jpeg); \
+             $g.Dispose(); $dst.Dispose(); $src.Dispose();",
+            esc_in, esc_out
+        );
+        if let Ok(st) = std::process::Command::new("powershell")
+            .args(["-NoProfile", "-WindowStyle", "Hidden", "-Command", &ps_thumb])
+            .creation_flags(CREATE_NO_WINDOW)
+            .status()
+        {
+            if st.success() && thumb_path.is_file() {
+                used_thumb = true;
+            }
+        }
+    }
+
+    let (bytes, mime) = if used_thumb {
+        let b = std::fs::read(&thumb_path)
+            .map_err(|e| format!("Não foi possível ler a miniatura gerada: {}", e))?;
+        let _ = std::fs::remove_file(&thumb_path);
+        (b, "image/jpeg")
+    } else {
+        let b = std::fs::read(&out_path)
+            .map_err(|e| format!("Não foi possível ler a captura gerada: {}", e))?;
+        (b, "image/png")
+    };
+
+    let data_url = format!("data:{};base64,{}", mime, encode_base64(&bytes));
+
+    Ok(CapturedScreenshot {
+        path: out_str,
+        name,
+        data_url,
+    })
+}
+
 #[tauri::command]
 async fn send_quick_prompt(
     app: tauri::AppHandle,
     shared: State<'_, AppSharedState>,
     text: String,
+    attachments: Option<Vec<String>>,
 ) -> Result<String, String> {
     let trimmed = text.trim();
-    if trimmed.is_empty() {
-        return Err("Digite uma mensagem antes de enviar.".to_string());
+    let attached_paths: Vec<String> = attachments
+        .unwrap_or_default()
+        .into_iter()
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+        .collect();
+
+    if trimmed.is_empty() && attached_paths.is_empty() {
+        return Err("Digite uma mensagem ou anexe uma captura antes de enviar.".to_string());
     }
+
+    let final_prompt = if attached_paths.is_empty() {
+        trimmed.to_string()
+    } else {
+        let refs = attached_paths
+            .iter()
+            .map(|p| format!("[Captura de tela anexada: {}]", p))
+            .collect::<Vec<_>>()
+            .join("\n");
+        if trimmed.is_empty() {
+            format!("Analise a captura de tela anexada:\n{}", refs)
+        } else {
+            format!("{}\n\n{}", trimmed, refs)
+        }
+    };
 
     let session = {
         let guard = shared.read().await;
@@ -75,21 +283,29 @@ async fn send_quick_prompt(
     };
 
     let client = reqwest::Client::new();
-    let cid = antigravity_api::create_quick_conversation(&client, &session, trimmed, Some("flash"))
+    let cid = antigravity_api::create_quick_conversation(&client, &session, &final_prompt, Some("flash"))
         .await?;
+
+    let display_title = if trimmed.is_empty() {
+        "Captura de tela".to_string()
+    } else if trimmed.chars().count() > 42 {
+        format!("{}…", trimmed.chars().take(41).collect::<String>())
+    } else {
+        trimmed.to_string()
+    };
 
     let snapshot = {
         let mut guard = shared.write().await;
         let now = now_ms();
         guard.island.status = AgentVisualState::Running;
-        guard.island.activity_label = infer_activity_from_text(trimmed);
+        guard.island.activity_label = infer_activity_from_text(&final_prompt);
         guard.island.conversation_id = Some(cid.clone());
-        guard.island.title = if trimmed.chars().count() > 42 {
-            format!("{}…", trimmed.chars().take(41).collect::<String>())
+        guard.island.title = display_title;
+        guard.island.summary = if attached_paths.is_empty() {
+            "Nova tarefa enviada pela Dynamic Island…".to_string()
         } else {
-            trimmed.to_string()
+            "Nova tarefa com captura de tela enviada pela Dynamic Island…".to_string()
         };
-        guard.island.summary = "Nova tarefa enviada pela Dynamic Island…".to_string();
         guard.island.started_at = Some(now);
         guard.island.updated_at = now;
         guard.demo_until_ms = now + 12_000;
@@ -121,6 +337,13 @@ async fn open_file(path: String) -> Result<bool, String> {
             .spawn()
             .map_err(|e| format!("Não foi possível abrir o arquivo: {}", e))?;
     }
+    #[cfg(target_os = "macos")]
+    {
+        std::process::Command::new("open")
+            .arg(&path)
+            .spawn()
+            .map_err(|e| format!("Não foi possível abrir o arquivo: {}", e))?;
+    }
     Ok(true)
 }
 
@@ -134,39 +357,54 @@ async fn start_right_drag(
         None => return Ok(()),
     };
 
-    let (start_cx, start_cy) = match win32::get_cursor_pos() {
-        Some(pos) => pos,
-        None => return Ok(()),
-    };
-    let start_win = match window.outer_position() {
-        Ok(pos) => pos,
-        Err(_) => return Ok(()),
-    };
-
+    #[cfg(target_os = "macos")]
     {
-        let mut guard = shared.write().await;
-        if guard.is_dragging {
-            return Ok(());
-        }
-        guard.is_dragging = true;
+        let _ = &shared;
+        let _ = window.start_dragging();
+        return Ok(());
     }
 
-    let shared_clone = shared.inner().clone();
-    tauri::async_runtime::spawn(async move {
-        let _ = window.set_ignore_cursor_events(false);
-        while win32::is_right_button_down() {
-            if let Some((cx, cy)) = win32::get_cursor_pos() {
-                let new_x = start_win.x + (cx - start_cx);
-                let new_y = start_win.y + (cy - start_cy);
-                let _ = window.set_position(tauri::PhysicalPosition::new(new_x, new_y));
-            }
-            tokio::time::sleep(Duration::from_millis(8)).await;
-        }
-        let mut guard = shared_clone.write().await;
-        guard.is_dragging = false;
-    });
+    #[cfg(not(target_os = "macos"))]
+    {
+        let (start_cx, start_cy) = match win32::get_cursor_pos() {
+            Some(pos) => pos,
+            None => return Ok(()),
+        };
+        let start_win = match window.outer_position() {
+            Ok(pos) => pos,
+            Err(_) => return Ok(()),
+        };
 
-    Ok(())
+        {
+            let mut guard = shared.write().await;
+            if guard.is_dragging {
+                return Ok(());
+            }
+            guard.is_dragging = true;
+        }
+
+        let shared_clone = shared.inner().clone();
+        tauri::async_runtime::spawn(async move {
+            let _ = window.set_ignore_cursor_events(false);
+            while win32::is_right_button_down() {
+                if let Some((cx, cy)) = win32::get_cursor_pos() {
+                    let new_x = start_win.x + (cx - start_cx);
+                    let new_y = start_win.y + (cy - start_cy);
+                    let _ = window.set_position(tauri::PhysicalPosition::new(new_x, new_y));
+                }
+                tokio::time::sleep(Duration::from_millis(8)).await;
+            }
+            let mut guard = shared_clone.write().await;
+            guard.is_dragging = false;
+        });
+
+        Ok(())
+    }
+}
+
+#[tauri::command]
+async fn check_antigravity_installed() -> Result<bool, String> {
+    Ok(plugin_installer::is_antigravity_installed())
 }
 
 #[tauri::command]
@@ -315,7 +553,7 @@ pub fn run() {
 
             let mut tray_builder = TrayIconBuilder::new()
                 .menu(&menu)
-                .tooltip("Antigravity Dynamic Island")
+                .tooltip("Tentacle")
                 .on_menu_event(|app, event| match event.id.as_ref() {
                     "toggle" => {
                         if let Some(window) = app.get_webview_window("main") {
@@ -343,18 +581,21 @@ pub fn run() {
             }
             let _ = tray_builder.build(app)?;
 
-            // Configurar janela nativa no topo central, sem Alt+Tab, com click-through inicial
+            // Configurar janela nativa no topo central com click-through preciso
             if let Some(window) = app.get_webview_window("main") {
                 win32::position_top_center(&window);
                 win32::apply_tool_window_style(&window);
-                let _ = window.set_ignore_cursor_events(true);
+                let supports_cursor = win32::get_cursor_pos_scaled(1.0).is_some();
+                if supports_cursor {
+                    let _ = window.set_ignore_cursor_events(true);
+                }
 
                 // Task 1: Rastreador de cursor (25ms) para click-through preciso + olhar do mascote
                 let win_clone = window.clone();
                 let app_cursor = app_handle.clone();
                 let shared_cursor = shared.clone();
                 tauri::async_runtime::spawn(async move {
-                    let mut currently_ignoring = true;
+                    let mut currently_ignoring = supports_cursor;
                     let mut last_sent_cursor: (i32, i32) = (0, 0);
                     loop {
                         tokio::time::sleep(Duration::from_millis(25)).await;
@@ -371,15 +612,17 @@ pub fn run() {
                             continue;
                         }
 
-                        if let (Some((cx, cy)), Ok(win_pos), Ok(win_size), Ok(scale)) = (
-                            win32::get_cursor_pos(),
+                        if let (Ok(win_pos), Ok(win_size), Ok(scale)) = (
                             win_clone.outer_position(),
                             win_clone.outer_size(),
                             win_clone.scale_factor(),
                         ) {
-                            let hit_w = (hitbox.width * scale) as i32;
-                            let hit_h = (hitbox.height * scale) as i32;
-                            let top_pad = (6.0 * scale) as i32;
+                            let Some((cx, cy)) = win32::get_cursor_pos_scaled(scale) else {
+                                continue;
+                            };
+                            let hit_w = ((hitbox.width + 24.0) * scale) as i32;
+                            let hit_h = ((hitbox.height + 24.0) * scale) as i32;
+                            let top_pad = (24.0 * scale) as i32;
 
                             let left = win_pos.x + (win_size.width as i32 - hit_w) / 2;
                             let right = left + hit_w;
@@ -605,10 +848,12 @@ pub fn run() {
             get_island_state,
             set_ui_hitbox,
             focus_island,
+            capture_screen,
             send_quick_prompt,
             open_antigravity,
             open_file,
             start_right_drag,
+            check_antigravity_installed,
             check_plugin_installed,
             install_antigravity_plugin,
             list_conversations,
