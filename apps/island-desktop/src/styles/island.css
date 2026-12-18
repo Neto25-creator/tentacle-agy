@@ -1,0 +1,111 @@
+@tailwind base;
+@tailwind components;
+@tailwind utilities;
+
+:root {
+  --island-bg: #000000;
+  --island-panel: #141416;
+  --island-composer: #161618;
+  --island-composer-focus: #1b1b1e;
+  --island-btn-bg: #18181b;
+  --island-btn-hover: #242429;
+  --island-badge-bg: #18181b;
+  --island-text: #f4f4f5;
+  --island-text-secondary: #d4d4d8;
+  --island-text-muted: #a1a1aa;
+  --island-text-subtle: #71717a;
+}
+
+@media (prefers-color-scheme: light) {
+  :root {
+    --island-bg: #ffffff;
+    --island-panel: #f4f4f6;
+    --island-composer: #f0f1f4;
+    --island-composer-focus: #e8eaef;
+    --island-btn-bg: #f0f1f4;
+    --island-btn-hover: #e4e6ec;
+    --island-badge-bg: #f0f1f4;
+    --island-text: #111114;
+    --island-text-secondary: #3f3f46;
+    --island-text-muted: #52525b;
+    --island-text-subtle: #71717a;
+  }
+}
+
+html,
+body,
+#root {
+  margin: 0;
+  padding: 0;
+  width: 100%;
+  height: 100%;
+  background: transparent !important;
+  overflow: hidden;
+  font-family: "Segoe UI Variable", "Segoe UI", Inter, system-ui, sans-serif;
+  -webkit-font-smoothing: antialiased;
+}
+
+.island-surface {
+  background: var(--island-bg);
+  color: var(--island-text);
+  border: none;
+  outline: none;
+  box-shadow: none;
+  transition: background-color 200ms ease, color 200ms ease;
+}
+
+.agy-panel {
+  background: var(--island-panel);
+  transition: background-color 200ms ease;
+}
+
+.agy-composer {
+  background: var(--island-composer);
+  transition: background-color 150ms ease;
+}
+
+.agy-composer:focus-within {
+  background: var(--island-composer-focus);
+}
+
+.agy-btn {
+  background: var(--island-btn-bg);
+  color: var(--island-text);
+  transition: background-color 150ms ease;
+}
+
+.agy-btn:hover {
+  background: var(--island-btn-hover);
+}
+
+.agy-badge {
+  background: var(--island-badge-bg);
+  color: var(--island-text-muted);
+}
+
+.agy-text {
+  color: var(--island-text);
+}
+
+.agy-text-secondary {
+  color: var(--island-text-secondary);
+}
+
+.agy-text-muted {
+  color: var(--island-text-muted);
+}
+
+.agy-text-subtle {
+  color: var(--island-text-subtle);
+}
+
+.tabular-nums {
+  font-variant-numeric: tabular-nums;
+}
+
+.line-clamp-3 {
+  display: -webkit-box;
+  -webkit-line-clamp: 3;
+  -webkit-box-orient: vertical;
+  overflow: hidden;
+}

@@ -1,0 +1,11 @@
+{
+  "name": "antigravity-island-bridge",
+  "displayName": "Dynamic Island Bridge",
+  "description": "Envia eventos do ciclo de vida do agente para a Dynamic Island flutuante no Windows via localhost.",
+  "version": "0.1.0",
+  "suggestedPrompts": [
+    "Verificar se a ponte da Dynamic Island está ativa",
+    "Executar uma tarefa de teste para validar os estados da ilha",
+    "Resumir a última tarefa executada"
+  ]
+}
