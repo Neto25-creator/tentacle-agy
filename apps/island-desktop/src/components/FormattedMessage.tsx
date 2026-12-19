@@ -35,7 +35,7 @@ function renderInline(
       nodes.push(
         <code
           key={k}
-          className="px-1 py-[1px] rounded-md bg-white/[0.08] font-mono text-[11px] agy-text break-all"
+          className="px-1 py-[1px] rounded-md bg-white/[0.08] font-mono text-[11px] agy-text break-words"
         >
           {token.slice(1, -1)}
         </code>,

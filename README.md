@@ -29,6 +29,13 @@ O **Tentacle** é um aplicativo desktop leve que adiciona uma **Dynamic Island f
 
 ## Animações em Ação
 
+### Finalização de Tarefa e Resposta Completa em Tempo Real
+Enquanto o Antigravity trabalha, a pílula fica discreta no modo **Pensando** com o cronômetro ao vivo. Assim que a tarefa termina e muda para **Pronto**, basta passar o mouse sobre a pílula (sem precisar clicar antes) para expandi-la e acompanhar a resposta completa formatada em **Markdown** (negrito, itálico, código inline, listas e arquivos clicáveis), crescendo suavemente até 75% da tela com rolagem automática.
+
+<div align="center">
+  <img src="./docs/gifs/task-completion-response.gif" alt="Finalização de tarefa do modo Pensando para Pronto com expansão no hover e resposta completa formatada ao vivo" width="460" />
+</div>
+
 ### Modo Detetive com Lupa
 Ao passar o mouse ou expandir a pílula, o mascote cresce, puxa uma lupa de trás do corpo, amplia o olho direito atrás da lente e acompanha em tempo real cada caractere que você digita no chat ou cada opção selecionada no menu.
 
