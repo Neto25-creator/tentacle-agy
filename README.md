@@ -10,7 +10,18 @@
     <img src="https://img.shields.io/badge/TypeScript-5.7-3178C6?style=flat-square&logo=typescript&logoColor=white" alt="TypeScript" />
     <img src="https://img.shields.io/badge/Rust-Native%20Win32-DEA584?style=flat-square&logo=rust&logoColor=black" alt="Rust" />
     <img src="https://img.shields.io/badge/Framer%20Motion-60fps-0055FF?style=flat-square&logo=framer&logoColor=white" alt="Framer Motion" />
+    <img src="https://img.shields.io/badge/macOS-Apple%20Silicon-000000?style=flat-square&logo=apple&logoColor=white" alt="macOS Apple Silicon" />
     <img src="https://img.shields.io/badge/Windows-10%20%2F%2011-0078D6?style=flat-square&logo=windows&logoColor=white" alt="Windows 10/11" />
+  </p>
+
+  <p>
+    <a href="https://github.com/Neto25-creator/tentacle-agy/releases/download/v0.1.0/Tentacle_0.1.0_aarch64.dmg">
+      <img src="https://img.shields.io/badge/Download%20macOS%20(.dmg)-v0.1.0-111114?style=for-the-badge&logo=apple&logoColor=white" alt="Download macOS" />
+    </a>
+    &nbsp;
+    <a href="https://github.com/Neto25-creator/tentacle-agy/releases/download/v0.1.0/Tentacle.exe">
+      <img src="https://img.shields.io/badge/Download%20Windows%20(.exe)-v0.1.0-2F71E3?style=for-the-badge&logo=windows&logoColor=white" alt="Download Windows" />
+    </a>
   </p>
 
   <br />
@@ -18,6 +29,19 @@
   <br />
   <sub><em>Sem sair da sua tela atual.</em></sub>
 </div>
+
+---
+
+## Download (v0.1.0)
+
+Baixe o executável pronto na [página de Releases](https://github.com/Neto25-creator/tentacle-agy/releases/tag/v0.1.0):
+
+| Sistema | Download direto | Instalação rápida |
+| :--- | :--- | :--- |
+| **macOS** (Apple Silicon) | [Tentacle_0.1.0_aarch64.dmg](https://github.com/Neto25-creator/tentacle-agy/releases/download/v0.1.0/Tentacle_0.1.0_aarch64.dmg) | Arraste para **Aplicativos**. Se o macOS mostrar aviso de app não verificado, execute `xattr -cr /Applications/Tentacle.app` no Terminal. |
+| **Windows** (`x86_64`) | [Tentacle.exe](https://github.com/Neto25-creator/tentacle-agy/releases/download/v0.1.0/Tentacle.exe) | Execute diretamente. Se o SmartScreen aparecer, clique em **Mais informações → Executar assim mesmo**. |
+
+> **Requisito:** é necessário ter o **Antigravity** instalado no computador. No macOS, para a captura de tela registrar outras janelas, habilite **Tentacle** em *Ajustes do Sistema → Privacidade e Segurança → Gravação de Tela*.
 
 ---
 
