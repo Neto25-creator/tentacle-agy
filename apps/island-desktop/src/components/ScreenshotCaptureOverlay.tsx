@@ -124,29 +124,25 @@ export function ScreenshotCaptureOverlay({
 
   return (
     <>
-      {/* 1. Piscada fotográfica de tela inteira (camera shutter flash) */}
+      {/* 1. Flash fotográfico suave (gradiente radial sem borda dura na janela flutuante) */}
       <AnimatePresence>
         {flashKey > 0 && (
           <motion.div
             key={`camera-flash-${flashKey}`}
             initial={{ opacity: 0 }}
-            animate={{ opacity: [0, 0.92, 0.3, 0] }}
+            animate={{ opacity: [0, 0.85, 0.28, 0] }}
             exit={{ opacity: 0 }}
             transition={{
-              duration: 0.32,
-              times: [0, 0.14, 0.45, 1],
+              duration: 0.34,
+              times: [0, 0.16, 0.5, 1],
               ease: "easeOut",
             }}
-            className="pointer-events-none fixed inset-0 z-50 bg-white"
-          >
-            {/* Moldura sutil de obturador de câmera */}
-            <motion.div
-              initial={{ scale: 1.04, opacity: 0.9 }}
-              animate={{ scale: 0.96, opacity: 0 }}
-              transition={{ duration: 0.3, ease: "easeOut" }}
-              className="absolute inset-4 rounded-2xl border-2 border-sky-400/70"
-            />
-          </motion.div>
+            style={{
+              background:
+                "radial-gradient(ellipse 75% 85% at 50% 35%, rgba(255,255,255,0.95) 0%, rgba(224,242,254,0.55) 45%, rgba(255,255,255,0) 85%)",
+            }}
+            className="pointer-events-none fixed inset-0 z-50"
+          />
         )}
       </AnimatePresence>
 

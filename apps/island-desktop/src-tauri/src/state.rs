@@ -1,4 +1,5 @@
 use serde::{Deserialize, Serialize};
+use std::collections::VecDeque;
 use std::sync::Arc;
 use std::time::{SystemTime, UNIX_EPOCH};
 use tokio::sync::RwLock;
@@ -147,6 +148,32 @@ impl Default for HitboxConfig {
     }
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct QueuedAttachment {
+    pub id: Option<String>,
+    pub path: String,
+    pub name: String,
+    pub data_url: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct QueuedPrompt {
+    pub id: String,
+    pub text: String,
+    pub attachments: Vec<QueuedAttachment>,
+    pub created_at: u64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+#[serde(rename_all = "camelCase")]
+pub struct QueueSnapshot {
+    pub items: Vec<QueuedPrompt>,
+    pub paused: bool,
+    pub last_error: Option<String>,
+}
+
 pub struct SharedInner {
     pub island: IslandState,
     pub session: SessionContext,
@@ -155,6 +182,21 @@ pub struct SharedInner {
     pub is_dragging: bool,
     pub demo_until_ms: u64,
     pub selected_conversation_id: Option<String>,
+    pub dispatched_conversation_id: Option<String>,
+    pub prompt_queue: VecDeque<QueuedPrompt>,
+    pub queue_paused: bool,
+    pub queue_last_error: Option<String>,
+    pub is_dispatching_prompt: bool,
+}
+
+impl SharedInner {
+    pub fn queue_snapshot(&self) -> QueueSnapshot {
+        QueueSnapshot {
+            items: self.prompt_queue.iter().cloned().collect(),
+            paused: self.queue_paused,
+            last_error: self.queue_last_error.clone(),
+        }
+    }
 }
 
 pub type AppSharedState = Arc<RwLock<SharedInner>>;
@@ -168,6 +210,11 @@ pub fn new_shared_state() -> AppSharedState {
         is_dragging: false,
         demo_until_ms: 0,
         selected_conversation_id: None,
+        dispatched_conversation_id: None,
+        prompt_queue: VecDeque::new(),
+        queue_paused: false,
+        queue_last_error: None,
+        is_dispatching_prompt: false,
     }))
 }
 

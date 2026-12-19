@@ -26,6 +26,7 @@ pub struct ConversationSnapshot {
     pub title: String,
     pub summary: String,
     pub run_state: String,
+    pub project_id: Option<String>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -38,8 +39,15 @@ struct ListConversationsResponse {
 #[serde(rename_all = "camelCase")]
 struct ApiConversation {
     id: Option<String>,
+    metadata: Option<ApiMetadata>,
     annotations: Option<ApiAnnotations>,
     state: Option<ApiState>,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct ApiMetadata {
+    project_id: Option<String>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -79,6 +87,15 @@ struct DaemonDiscoveryFile {
     csrf_token: Option<String>,
     #[serde(alias = "project_id")]
     project_id: Option<String>,
+}
+
+fn clean_project_id(raw: Option<&str>) -> Option<String> {
+    let trimmed = raw?.trim();
+    if trimmed.is_empty() || trimmed.eq_ignore_ascii_case("outside-of-project") {
+        None
+    } else {
+        Some(trimmed.to_string())
+    }
 }
 
 fn non_empty_trimmed(opt: Option<&str>) -> Option<String> {
@@ -301,11 +318,16 @@ async fn send_list_conversations_request(
                 .as_ref()
                 .and_then(|s| s.run_state.clone())
                 .unwrap_or_else(|| "RUN_STATE_IDLE".to_string());
+            let project_id = c
+                .metadata
+                .as_ref()
+                .and_then(|m| clean_project_id(m.project_id.as_deref()));
             Some(ConversationSnapshot {
                 id,
                 title,
                 summary,
                 run_state,
+                project_id,
             })
         })
         .collect())
@@ -345,6 +367,36 @@ pub async fn list_api_conversations(
             Vec::new()
         }
     }
+}
+
+pub async fn resolve_active_project_id(
+    client: &reqwest::Client,
+    session: &SessionContext,
+    preferred_conversation_id: Option<&str>,
+) -> Option<String> {
+    if let Some(pid) = clean_project_id(session.project_id.as_deref()) {
+        return Some(pid);
+    }
+
+    let list = list_api_conversations(client, session).await;
+    if let Some(target_id) = preferred_conversation_id {
+        if let Some(pid) = list
+            .iter()
+            .find(|c| c.id == target_id)
+            .and_then(|c| clean_project_id(c.project_id.as_deref()))
+        {
+            return Some(pid);
+        }
+    }
+
+    // Prioriza a conversa em execução com projectId válido, ou a conversa mais recente com projectId válido
+    list.iter()
+        .find(|c| c.run_state == "RUN_STATE_RUNNING" && clean_project_id(c.project_id.as_deref()).is_some())
+        .and_then(|c| clean_project_id(c.project_id.as_deref()))
+        .or_else(|| {
+            list.iter()
+                .find_map(|c| clean_project_id(c.project_id.as_deref()))
+        })
 }
 
 pub async fn fetch_conversation(
@@ -747,7 +799,7 @@ pub fn read_transcript_preview(conversation_id: &str) -> Option<String> {
 
     let mut file = File::open(path).ok()?;
     let file_len = file.metadata().ok()?.len();
-    let tail_size: u64 = 24 * 1024;
+    let tail_size: u64 = 96 * 1024;
     if file_len > tail_size {
         let _ = file.seek(SeekFrom::End(-(tail_size as i64)));
     }
@@ -772,9 +824,9 @@ pub fn read_transcript_preview(conversation_id: &str) -> Option<String> {
                 || role.eq_ignore_ascii_case("assistant");
             if is_assistant {
                 if let Some(txt) = extract_text_from_json(&val) {
-                    let cleaned = sanitize_preview(&txt);
+                    let cleaned = sanitize_markdown_message(&txt);
                     if !cleaned.is_empty() {
-                        return Some(truncate_clean(&cleaned, 220));
+                        return Some(cleaned);
                     }
                 }
             }
@@ -785,10 +837,9 @@ pub fn read_transcript_preview(conversation_id: &str) -> Option<String> {
 }
 
 pub fn scan_transcript(selected_id: Option<&str>) -> Option<LocalTranscriptSnapshot> {
-    if let Some(cid) = selected_id {
-        if let Some(snap) = read_transcript_snapshot_by_id(cid) {
-            return Some(snap);
-        }
+    if let Some(cid) = selected_id.map(str::trim).filter(|s| !s.is_empty()) {
+        // Quando uma conversa específica foi solicitada, nunca misturar com o transcript de outra conversa
+        return read_transcript_snapshot_by_id(cid);
     }
 
     let home = dirs::home_dir()?;
@@ -935,9 +986,10 @@ pub fn read_transcript_snapshot_by_id(conversation_id: &str) -> Option<LocalTran
             }
         }
     }
-    // Ignora daemons muito antigos (> 10 min sem update no transcript), mas detecta qualquer task recente aberta
+    // Só considera background task ativa se o transcript tiver sido atualizado recentemente (< 60s),
+    // evitando falso positivo prolongado com servidores daemon (ex.: npm run dev)
     let has_running_bg_task =
-        age_ms < 600_000 && started_tasks.iter().any(|t| !finished_tasks.contains(t));
+        age_ms < 60_000 && started_tasks.iter().any(|t| !finished_tasks.contains(t));
 
     let mut last_user_text: Option<String> = None;
     let mut last_assistant_text: Option<String> = None;
@@ -967,7 +1019,7 @@ pub fn read_transcript_snapshot_by_id(conversation_id: &str) -> Option<LocalTran
 
         if entry_type == "PLANNER_RESPONSE" {
             let has_text = extract_text_from_json(&val)
-                .map(|t| sanitize_preview(&t))
+                .map(|t| sanitize_markdown_message(&t))
                 .filter(|t| !t.is_empty());
             let tool_name = val
                 .get("tool_calls")
@@ -979,7 +1031,7 @@ pub fn read_transcript_snapshot_by_id(conversation_id: &str) -> Option<LocalTran
 
             if last_assistant_text.is_none() {
                 if let Some(ref txt) = has_text {
-                    last_assistant_text = Some(truncate_clean(txt, 220));
+                    last_assistant_text = Some(txt.clone());
                 }
             }
 
@@ -1075,6 +1127,35 @@ fn extract_text_from_json(val: &serde_json::Value) -> Option<String> {
         }
     }
     None
+}
+
+fn sanitize_markdown_message(raw: &str) -> String {
+    let cleaned = raw
+        .replace("\r\n", "\n")
+        .replace("<USER_REQUEST>", "")
+        .replace("</USER_REQUEST>", "");
+
+    let mut lines: Vec<&str> = Vec::new();
+    let mut consecutive_empty = 0usize;
+    for line in cleaned.lines() {
+        let trimmed_end = line.trim_end();
+        if trimmed_end.trim().is_empty() {
+            consecutive_empty += 1;
+            if consecutive_empty <= 1 && !lines.is_empty() {
+                lines.push("");
+            }
+        } else {
+            consecutive_empty = 0;
+            lines.push(trimmed_end);
+        }
+    }
+
+    while lines.last().map(|l| l.is_empty()).unwrap_or(false) {
+        lines.pop();
+    }
+
+    let joined = lines.join("\n");
+    truncate_clean(joined.trim(), 16_000)
 }
 
 fn sanitize_preview(raw: &str) -> String {
@@ -1418,5 +1499,23 @@ mod tests {
 
         server.abort();
         let _ = std::fs::remove_file(&img_path);
+    }
+
+    #[test]
+    fn clean_project_id_rejects_outside_of_project_and_blank() {
+        assert_eq!(clean_project_id(None), None);
+        assert_eq!(clean_project_id(Some("   ")), None);
+        assert_eq!(clean_project_id(Some("outside-of-project")), None);
+        assert_eq!(clean_project_id(Some("OUTSIDE-OF-PROJECT")), None);
+        assert_eq!(
+            clean_project_id(Some(" e9e8decf-cd8c-4585-ba3b-0b11a86ed824 ")),
+            Some("e9e8decf-cd8c-4585-ba3b-0b11a86ed824".to_string())
+        );
+    }
+
+    #[test]
+    fn scan_transcript_never_mixes_another_conversation_when_id_is_specified() {
+        let missing = scan_transcript(Some("non-existent-conversation-id-99999999"));
+        assert!(missing.is_none());
     }
 }

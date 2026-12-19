@@ -16,7 +16,7 @@
         "label": "main",
         "title": "Tentacle",
         "width": 680,
-        "height": 390,
+        "height": 640,
         "resizable": false,
         "decorations": false,
         "transparent": true,

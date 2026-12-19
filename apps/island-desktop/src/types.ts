@@ -13,6 +13,25 @@ export interface CapturedScreenshot {
   dataUrl: string;
 }
 
+export interface QueuedMessage {
+  id: string;
+  text: string;
+  attachments: CapturedScreenshot[];
+  createdAt: number;
+}
+
+export interface PromptQueueSnapshot {
+  items: QueuedMessage[];
+  paused: boolean;
+  lastError: string | null;
+}
+
+export interface EnqueueOutcome {
+  status: "sent" | "queued";
+  conversationId: string | null;
+  queueLength: number;
+}
+
 export interface ConversationOption {
   id: string;
   title: string;

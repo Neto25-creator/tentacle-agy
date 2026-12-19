@@ -17,6 +17,7 @@ import { useIslandState } from "../hooks/useIslandState";
 import { useElapsedTimer } from "../hooks/useElapsedTimer";
 import { StatusIndicator } from "./StatusIndicator";
 import { FileAttachmentChip } from "./FileAttachmentChip";
+import { FormattedMessage } from "./FormattedMessage";
 import { AntigravityMascot, type PillLevitationFrame } from "./AntigravityMascot";
 import { PillGripTentacles, PillLevitationAura } from "./MascotParticles";
 import {
@@ -28,14 +29,23 @@ import {
   StartupIntroOverlay,
   type IntroPillTransform,
 } from "./StartupIntroOverlay";
-import type { CapturedScreenshot, ConversationOption } from "../types";
+import type {
+  CapturedScreenshot,
+  ConversationOption,
+  EnqueueOutcome,
+  IslandState,
+  PromptQueueSnapshot,
+  QueuedMessage,
+} from "../types";
 
 const COLLAPSED_WIDTH = 180;
 const COLLAPSED_HEIGHT = 36;
 const EXPANDED_WIDTH = 336;
 const EXPANDED_BASE_HEIGHT = 232;
-const EXPANDED_WITH_FILES_HEIGHT = 278;
 const MASCOT_EXTRA_WIDTH = 62;
+const TEXTAREA_MIN_HEIGHT = 24;
+const TEXTAREA_MAX_HEIGHT = 132;
+const MESSAGE_BASELINE_HEIGHT = 54;
 
 const EASE_OUT: [number, number, number, number] = [0.22, 1, 0.36, 1];
 const EASE_IN_OUT: [number, number, number, number] = [0.4, 0, 0.2, 1];
@@ -50,6 +60,13 @@ export function DynamicIsland() {
 
   const [expanded, setExpanded] = useState(false);
   const [promptText, setPromptText] = useState("");
+  const [composerExtraHeight, setComposerExtraHeight] = useState(0);
+  const [messageContentHeight, setMessageContentHeight] = useState(MESSAGE_BASELINE_HEIGHT);
+  const [viewportHeight, setViewportHeight] = useState(() =>
+    typeof window !== "undefined" ? window.innerHeight : 900,
+  );
+  const [queuedMessages, setQueuedMessages] = useState<QueuedMessage[]>([]);
+  const [queuePaused, setQueuePaused] = useState(false);
   const [sending, setSending] = useState(false);
   const [feedback, setFeedback] = useState<string | null>(null);
   const [inputFocused, setInputFocused] = useState(false);
@@ -89,11 +106,25 @@ export function DynamicIsland() {
   const pillLevitateControls = useAnimationControls();
   const pillLevitatingRef = useRef(false);
   const introRunningRef = useRef(true);
+  const capturingScreenRef = useRef(false);
+  const stickyExpandedAfterCaptureRef = useRef(false);
   const pillSlotRef = useRef<HTMLDivElement | null>(null);
   const pendingShotRef = useRef<CapturedScreenshot | null>(null);
   const composerRef = useRef<HTMLFormElement | null>(null);
+  const messageMeasureRef = useRef<HTMLDivElement | null>(null);
+  const cameraBtnRef = useRef<HTMLButtonElement | null>(null);
+  const nativeCameraHoveredRef = useRef(false);
+  const expandedRef = useRef(expanded);
+  const inputFocusedRef = useRef(inputFocused);
+  const chatPickerOpenRef = useRef(chatPickerOpen);
 
-  const inputRef = useRef<HTMLInputElement | null>(null);
+  expandedRef.current = expanded;
+  inputFocusedRef.current = inputFocused;
+  chatPickerOpenRef.current = chatPickerOpen;
+
+  const inputRef = useRef<HTMLTextAreaElement | null>(null);
+  const feedbackTimerRef = useRef<number | null>(null);
+  const prevExpandedRef = useRef(false);
   const hoverOpenTimer = useRef<number | null>(null);
   const hoverCloseTimer = useRef<number | null>(null);
   const didDragRef = useRef(false);
@@ -171,7 +202,11 @@ export function DynamicIsland() {
       const installed = await invoke<boolean>("check_plugin_installed");
       setPluginInstalled(installed);
       if (!installed && expandIfMissing && !introRunningRef.current) {
-        setExpanded(true);
+        // Só expande pedindo plugin se a conexão nativa via hub_*.json ainda não estiver ativa
+        const currentState = await invoke<IslandState>("get_island_state").catch(() => null);
+        if (!currentState?.connected) {
+          setExpanded(true);
+        }
       }
       return true;
     } catch {
@@ -192,6 +227,26 @@ export function DynamicIsland() {
   useEffect(() => {
     void verifyAntigravityInstalled(false);
 
+    // Sincroniza fila FIFO nativa do backend Rust (funciona mesmo quando a janela está oculta)
+    invoke<PromptQueueSnapshot>("get_prompt_queue")
+      .then((snap) => {
+        if (snap) {
+          setQueuedMessages(snap.items ?? []);
+          setQueuePaused(Boolean(snap.paused));
+        }
+      })
+      .catch(() => {});
+
+    const unlistenQueue = listen<PromptQueueSnapshot>("prompt-queue-changed", (event) => {
+      const snap = event.payload;
+      if (!snap) return;
+      setQueuedMessages(snap.items ?? []);
+      setQueuePaused(Boolean(snap.paused));
+      if (snap.lastError) {
+        setFeedback(snap.lastError);
+      }
+    });
+
     const unlistenPlugin = listen<boolean>("plugin-installed", () => {
       setPluginInstalled(true);
       setFeedback("Integração configurada com sucesso!");
@@ -199,6 +254,7 @@ export function DynamicIsland() {
     });
 
     return () => {
+      unlistenQueue.then((fn) => fn()).catch(() => {});
       unlistenPlugin.then((fn) => fn()).catch(() => {});
     };
   }, [verifyAntigravityInstalled]);
@@ -214,19 +270,115 @@ export function DynamicIsland() {
     }
   };
 
+  const showTemporaryFeedback = useCallback((message: string, durationMs = 2600) => {
+    setFeedback(message);
+    if (feedbackTimerRef.current) {
+      window.clearTimeout(feedbackTimerRef.current);
+    }
+    feedbackTimerRef.current = window.setTimeout(() => {
+      setFeedback(null);
+      feedbackTimerRef.current = null;
+    }, durationMs);
+  }, []);
+
+  const resizeTextarea = useCallback((el?: HTMLTextAreaElement | null) => {
+    const target = el ?? inputRef.current;
+    if (!target) {
+      setComposerExtraHeight(0);
+      return;
+    }
+    target.style.height = "auto";
+    const clamped = Math.min(
+      TEXTAREA_MAX_HEIGHT,
+      Math.max(TEXTAREA_MIN_HEIGHT, target.scrollHeight),
+    );
+    target.style.height = `${clamped}px`;
+    setComposerExtraHeight(Math.max(0, clamped - TEXTAREA_MIN_HEIGHT));
+  }, []);
+
+  useLayoutEffect(() => {
+    if (!expanded) return;
+    resizeTextarea();
+  }, [promptText, expanded, resizeTextarea]);
+
+  useEffect(() => {
+    const onResize = () => setViewportHeight(window.innerHeight);
+    window.addEventListener("resize", onResize);
+    return () => window.removeEventListener("resize", onResize);
+  }, []);
+
+  useLayoutEffect(() => {
+    if (!expanded) return;
+    const el = messageMeasureRef.current;
+    if (!el) return;
+    const measure = () => {
+      const h = Math.ceil(el.getBoundingClientRect().height);
+      if (h > 0) setMessageContentHeight(h);
+    };
+    measure();
+    if (typeof ResizeObserver !== "undefined") {
+      const obs = new ResizeObserver(measure);
+      obs.observe(el);
+      return () => obs.disconnect();
+    }
+  }, [expanded, island.summary, island.generatedFiles, needsScreenPermission, chatPickerOpen]);
+
+  const needsPluginSetup = !island.connected && !pluginInstalled && !dismissedSetup;
+  const showingComposerView =
+    antigravityInstalled && !chatPickerOpen && !needsPluginSetup;
   const hasFiles = (island.generatedFiles?.length ?? 0) > 0;
   const hasAttachments = attachedScreenshots.length > 0;
-  const expandedHeight =
-    (hasFiles && !needsScreenPermission
-      ? EXPANDED_WITH_FILES_HEIGHT
-      : EXPANDED_BASE_HEIGHT) + (hasAttachments ? 46 : 0);
+  const queueStackHeight =
+    showingComposerView && queuedMessages.length > 0
+      ? Math.min(
+          156,
+          36 +
+            queuedMessages.reduce(
+              (acc, item) =>
+                acc +
+                (item.text.length > 34 || item.text.includes("\n") ? 46 : 34) +
+                (item.attachments.length > 0 ? 20 : 0),
+              0,
+            ),
+        )
+      : 0;
 
-  // Sincroniza hitbox (mascote ao lado esquerdo + pílula) com a camada Win32
+  const isTauriRuntime =
+    typeof window !== "undefined" && "__TAURI_INTERNALS__" in window;
+  const refScreenHeight = isTauriRuntime
+    ? window.screen?.availHeight || window.screen?.height || viewportHeight
+    : viewportHeight;
+  // Cresce até no máximo 75% da altura da tela; acima disso habilita rolagem interna na mensagem
+  const maxExpandedHeight = Math.max(
+    280,
+    Math.min(
+      Math.floor(refScreenHeight * 0.75),
+      Math.max(280, viewportHeight - 56),
+    ),
+  );
+  const extraMessageHeight =
+    showingComposerView && !needsScreenPermission
+      ? Math.max(0, messageContentHeight - MESSAGE_BASELINE_HEIGHT)
+      : 0;
+  const rawExpandedHeight =
+    EXPANDED_BASE_HEIGHT +
+    extraMessageHeight +
+    (showingComposerView && hasAttachments ? 46 : 0) +
+    (showingComposerView ? composerExtraHeight : 0) +
+    queueStackHeight;
+  const expandedHeight = Math.min(maxExpandedHeight, rawExpandedHeight);
+
+  const isFreshlyExpanding = expanded && !prevExpandedRef.current;
+  useEffect(() => {
+    prevExpandedRef.current = expanded;
+  }, [expanded]);
+
+  // Sincroniza hitbox exata da pílula/card com o rastreador global nativo
   useEffect(() => {
     invoke("set_ui_hitbox", {
       expanded,
       width: (expanded ? EXPANDED_WIDTH : COLLAPSED_WIDTH) + (expanded ? MASCOT_EXTRA_WIDTH + 22 : MASCOT_EXTRA_WIDTH),
-      height: expanded ? expandedHeight + 36 : 78,
+      height: expanded ? expandedHeight : COLLAPSED_HEIGHT,
     }).catch(() => {});
   }, [expanded, expandedHeight]);
 
@@ -284,6 +436,7 @@ export function DynamicIsland() {
 
   const collapse = useCallback(() => {
     clearTimers();
+    stickyExpandedAfterCaptureRef.current = false;
     setExpanded(false);
     setInputFocused(false);
     setChatPickerOpen(false);
@@ -316,7 +469,7 @@ export function DynamicIsland() {
     };
   }, [collapse]);
 
-  // Fechar com Esc ou perda de foco da janela
+  // Fechar com Esc ou perda de foco da janela (ignora blur durante captura/pós-captura para nunca encolher para pílula!)
   useEffect(() => {
     const onKeyDown = (e: KeyboardEvent) => {
       if (e.key === "Escape" && expanded) {
@@ -324,7 +477,11 @@ export function DynamicIsland() {
       }
     };
     const onBlur = () => {
-      if (expanded) {
+      if (
+        expanded &&
+        !capturingScreenRef.current &&
+        !stickyExpandedAfterCaptureRef.current
+      ) {
         collapse();
       }
     };
@@ -336,10 +493,153 @@ export function DynamicIsland() {
     };
   }, [expanded, collapse]);
 
+  // Após tirar print, mantém a ilha aberta em modo estendido até o mouse se afastar bastante (> 180px)
+  useEffect(() => {
+    if (!expanded) return;
+
+    const onGlobalMouseMove = (e: MouseEvent) => {
+      if (
+        !stickyExpandedAfterCaptureRef.current ||
+        capturingScreenRef.current ||
+        inputFocused
+      ) {
+        return;
+      }
+      const rect = pillSlotRef.current?.getBoundingClientRect();
+      if (!rect) return;
+
+      const margin = 180;
+      const farLeft = e.clientX < rect.left - margin - 60;
+      const farRight = e.clientX > rect.right + margin;
+      const farBottom = e.clientY > rect.bottom + margin;
+      if (farLeft || farRight || farBottom) {
+        collapse();
+      }
+    };
+
+    const unlistenLook = listen<[number, number]>("mascot-look", (event) => {
+      if (
+        !stickyExpandedAfterCaptureRef.current ||
+        capturingScreenRef.current ||
+        inputFocused ||
+        !event.payload
+      ) {
+        return;
+      }
+      const [dx, dy] = event.payload;
+      // Só recolhe quando o cursor global vai bem longe da ilha no monitor
+      if (Math.abs(dx) > 0.78 || dy > 0.88) {
+        collapse();
+      }
+    });
+
+    window.addEventListener("mousemove", onGlobalMouseMove);
+    return () => {
+      window.removeEventListener("mousemove", onGlobalMouseMove);
+      unlistenLook.then((fn) => fn()).catch(() => {});
+    };
+  }, [expanded, inputFocused, collapse]);
+
+  // Hover global nativo (funciona mesmo sem clicar antes no Tentacle e sem roubar foco de outros aplicativos!)
+  useEffect(() => {
+    const unlistenHover = listen<{
+      overPill: boolean;
+      overMascot: boolean;
+      overIsland: boolean;
+      x: number;
+      y: number;
+    }>("island-cursor-hover", (event) => {
+      const payload = event.payload;
+      if (!payload) return;
+      const { overPill, overIsland, x, y } = payload;
+
+      if (!expandedRef.current) {
+        if (
+          overPill &&
+          !pillLevitatingRef.current &&
+          !introRunningRef.current &&
+          !pointerDownRef.current
+        ) {
+          if (hoverCloseTimer.current) {
+            window.clearTimeout(hoverCloseTimer.current);
+            hoverCloseTimer.current = null;
+          }
+          if (!hoverOpenTimer.current) {
+            hoverOpenTimer.current = window.setTimeout(() => {
+              hoverOpenTimer.current = null;
+              if (!pointerDownRef.current && !introRunningRef.current) {
+                setExpanded(true);
+              }
+            }, 160);
+          }
+        } else if (!overPill && hoverOpenTimer.current) {
+          window.clearTimeout(hoverOpenTimer.current);
+          hoverOpenTimer.current = null;
+        }
+        return;
+      }
+
+      // Quando já está expandido: mantém aberto enquanto o mouse estiver sobre pílula ou mascote
+      if (overIsland) {
+        if (hoverCloseTimer.current) {
+          window.clearTimeout(hoverCloseTimer.current);
+          hoverCloseTimer.current = null;
+        }
+
+        // Detecta hover no botão redondo de câmera mesmo com a janela desfocada
+        const camRect = cameraBtnRef.current?.getBoundingClientRect();
+        if (camRect) {
+          const isOverCam =
+            x >= camRect.left - 3 &&
+            x <= camRect.right + 3 &&
+            y >= camRect.top - 3 &&
+            y <= camRect.bottom + 3;
+          if (isOverCam && !nativeCameraHoveredRef.current) {
+            nativeCameraHoveredRef.current = true;
+            setCameraBtnHovered(true);
+            setMascotFocusTarget({ x: 0.15, y: 0.25 });
+          } else if (!isOverCam && nativeCameraHoveredRef.current) {
+            nativeCameraHoveredRef.current = false;
+            setCameraBtnHovered(false);
+            if (!inputFocusedRef.current && !chatPickerOpenRef.current) {
+              setMascotFocusTarget(null);
+            }
+          }
+        }
+      } else {
+        if (nativeCameraHoveredRef.current) {
+          nativeCameraHoveredRef.current = false;
+          setCameraBtnHovered(false);
+        }
+        if (
+          !inputFocusedRef.current &&
+          !capturingScreenRef.current &&
+          !stickyExpandedAfterCaptureRef.current &&
+          !hoverCloseTimer.current
+        ) {
+          hoverCloseTimer.current = window.setTimeout(() => {
+            hoverCloseTimer.current = null;
+            setExpanded(false);
+            setCameraBtnHovered(false);
+            setMascotFocusTarget(null);
+            setFeedback(null);
+          }, 300);
+        }
+      }
+    });
+
+    return () => {
+      unlistenHover.then((fn) => fn()).catch(() => {});
+    };
+  }, []);
+
   useEffect(() => {
     return () => {
       dragCleanupRef.current?.();
       dragCleanupRef.current = null;
+      if (feedbackTimerRef.current) {
+        window.clearTimeout(feedbackTimerRef.current);
+      }
     };
   }, []);
 
@@ -356,7 +656,12 @@ export function DynamicIsland() {
 
   const handleMouseLeave = () => {
     clearTimers();
-    if (expanded && !inputFocused && !capturingScreen) {
+    if (
+      expanded &&
+      !inputFocused &&
+      !capturingScreenRef.current &&
+      !stickyExpandedAfterCaptureRef.current
+    ) {
       hoverCloseTimer.current = window.setTimeout(() => {
         setExpanded(false);
         setCameraBtnHovered(false);
@@ -442,16 +747,22 @@ export function DynamicIsland() {
       window.setTimeout(() => setFeedback(null), 2600);
     }
     setFlyingShot(null);
+    capturingScreenRef.current = false;
     setCapturingScreen(false);
+    // Mantém em modo estendido após a print até o mouse se afastar muito da ilha
+    stickyExpandedAfterCaptureRef.current = true;
+    setExpanded(true);
     window.setTimeout(() => {
       inputRef.current?.focus();
     }, 40);
   }, []);
 
   const handleCaptureScreenshot = async (skipPermissionCheck = false) => {
-    if (capturingScreen) return;
+    if (capturingScreenRef.current || capturingScreen) return;
 
     clearTimers();
+    capturingScreenRef.current = true;
+    stickyExpandedAfterCaptureRef.current = true;
     setCapturingScreen(true);
     setFeedback(null);
     setExpanded(true);
@@ -465,6 +776,8 @@ export function DynamicIsland() {
         if (!hasPermission) {
           invoke("request_screen_recording_permission").catch(() => {});
           setNeedsScreenPermission(true);
+          capturingScreenRef.current = false;
+          stickyExpandedAfterCaptureRef.current = false;
           setCapturingScreen(false);
           return;
         }
@@ -547,27 +860,74 @@ export function DynamicIsland() {
     setAttachedScreenshots((prev) => prev.filter((item) => item.id !== id));
   };
 
+  const handleRemoveQueuedMessage = (id: string) => {
+    setQueuedMessages((prev) => prev.filter((item) => item.id !== id));
+    invoke<PromptQueueSnapshot>("remove_queued_prompt", { id })
+      .then((snap) => {
+        if (snap) {
+          setQueuedMessages(snap.items ?? []);
+          setQueuePaused(Boolean(snap.paused));
+        }
+      })
+      .catch(() => {});
+  };
+
+  const handleClearQueue = () => {
+    setQueuedMessages([]);
+    setQueuePaused(false);
+    invoke<PromptQueueSnapshot>("clear_prompt_queue").catch(() => {});
+    showTemporaryFeedback("Fila de mensagens limpa", 2000);
+  };
+
+  const handleResumeQueue = () => {
+    setQueuePaused(false);
+    setFeedback(null);
+    invoke<PromptQueueSnapshot>("resume_prompt_queue").catch(() => {});
+    showTemporaryFeedback("Retomando envio da fila...", 2000);
+  };
+
   const handleSend = async (e?: React.FormEvent) => {
     e?.preventDefault();
     const text = promptText.trim();
-    if ((!text && attachedScreenshots.length === 0) || sending) return;
+    if (!text && attachedScreenshots.length === 0) return;
+
+    const attachmentsToSend = [...attachedScreenshots];
+    setPromptText("");
+    setAttachedScreenshots([]);
+    setComposerExtraHeight(0);
+    if (inputRef.current) {
+      inputRef.current.style.height = `${TEXTAREA_MIN_HEIGHT}px`;
+    }
 
     setSending(true);
     setFeedback(null);
     try {
-      await invoke("send_quick_prompt", {
+      const outcome = await invoke<EnqueueOutcome>("enqueue_or_send_prompt", {
         text,
-        attachments: attachedScreenshots.map((s) => s.path),
+        attachments: attachmentsToSend,
       });
-      setPromptText("");
-      setAttachedScreenshots([]);
-      setFeedback(
-        attachedScreenshots.length > 0
-          ? "Mensagem com captura enviada ao Antigravity"
-          : "Tarefa enviada ao Antigravity",
-      );
-      window.setTimeout(() => setFeedback(null), 2500);
+
+      if (outcome.status === "queued") {
+        showTemporaryFeedback(
+          `Mensagem na fila (#${outcome.queueLength}) · aguardando conclusão`,
+          2600,
+        );
+        window.setTimeout(() => inputRef.current?.focus(), 20);
+      } else {
+        showTemporaryFeedback(
+          attachmentsToSend.length > 0
+            ? "Nova tarefa com captura enviada ao projeto no Antigravity"
+            : "Nova tarefa enviada ao projeto no Antigravity",
+          2500,
+        );
+      }
     } catch (err) {
+      setPromptText((prev) => (prev ? prev : text));
+      if (attachmentsToSend.length > 0) {
+        setAttachedScreenshots((prev) =>
+          prev.length > 0 ? prev : attachmentsToSend,
+        );
+      }
       setFeedback(typeof err === "string" ? err : "Não foi possível enviar.");
     } finally {
       setSending(false);
@@ -662,7 +1022,12 @@ export function DynamicIsland() {
         : "Pronto";
 
   const canSend =
-    !sending && (promptText.trim().length > 0 || attachedScreenshots.length > 0);
+    promptText.trim().length > 0 || attachedScreenshots.length > 0;
+  const isQueueMode =
+    island.status === "running" ||
+    island.status === "waiting_user" ||
+    sending ||
+    queuedMessages.length > 0;
   const dragHint = IS_MAC
     ? "Arraste para mover (3 dedos)"
     : "Botão direito para mover";
@@ -748,7 +1113,11 @@ export function DynamicIsland() {
           expanded
             ? {
                 width: { duration: 0.24, delay: 0, ease: EASE_OUT },
-                height: { duration: 0.26, delay: 0.16, ease: EASE_OUT },
+                height: {
+                  duration: isFreshlyExpanding ? 0.26 : 0.16,
+                  delay: isFreshlyExpanding ? 0.16 : 0,
+                  ease: EASE_OUT,
+                },
                 borderRadius: { duration: 0.24, delay: 0.12, ease: EASE_OUT },
               }
             : {
@@ -787,15 +1156,25 @@ export function DynamicIsland() {
                 </span>
               </div>
 
-              {island.status === "running" ? (
-                <span className="text-[11.5px] font-medium agy-text-muted tabular-nums shrink-0">
-                  {elapsed}
-                </span>
-              ) : (
-                <span className="text-[10.5px] agy-text-subtle font-medium tracking-wide shrink-0">
-                  AGY
-                </span>
-              )}
+              <div className="flex items-center gap-1.5 shrink-0">
+                {queuedMessages.length > 0 && (
+                  <span
+                    title={`${queuedMessages.length} na fila`}
+                    className="text-[10px] font-semibold px-1.5 py-0.5 rounded-full bg-[#2F71E3]/20 text-[#60a5fa] tabular-nums"
+                  >
+                    +{queuedMessages.length}
+                  </span>
+                )}
+                {island.status === "running" ? (
+                  <span className="text-[11.5px] font-medium agy-text-muted tabular-nums">
+                    {elapsed}
+                  </span>
+                ) : (
+                  <span className="text-[10.5px] agy-text-subtle font-medium tracking-wide">
+                    AGY
+                  </span>
+                )}
+              </div>
             </motion.div>
           ) : (
             <motion.div
@@ -808,7 +1187,7 @@ export function DynamicIsland() {
               {/* Cabeçalho estilo Antigravity */}
               <div
                 onMouseDown={handlePointerDragStart}
-                className={`flex items-center justify-between gap-2 px-0.5 ${
+                className={`shrink-0 flex items-center justify-between gap-2 px-0.5 ${
                   IS_MAC ? "cursor-grab active:cursor-grabbing" : ""
                 }`}
               >
@@ -942,7 +1321,7 @@ export function DynamicIsland() {
                     </span>
                   )}
                 </div>
-              ) : !pluginInstalled && !dismissedSetup ? (
+              ) : needsPluginSetup ? (
                 <div className="agy-panel rounded-2xl p-3.5 flex flex-col gap-2.5">
                   <div className="flex items-start gap-2.5">
                     <ShieldCheck className="w-4 h-4 text-[#2F71E3] shrink-0 mt-0.5" />
@@ -1014,21 +1393,24 @@ export function DynamicIsland() {
                       </div>
                     </div>
                   ) : (
-                    <div className="agy-panel rounded-2xl px-3.5 py-2.5 flex flex-col gap-2">
-                      <p className="text-[12.5px] leading-relaxed agy-text-secondary line-clamp-3">
-                        {island.summary || "Nenhuma atualização recente."}
-                      </p>
-                      {hasFiles && (
-                        <div className="flex flex-col gap-1.5 pt-0.5">
-                          {island.generatedFiles.slice(0, 2).map((file) => (
-                            <FileAttachmentChip
-                              key={file.path}
-                              file={file}
-                              onOpen={handleOpenFile}
-                            />
-                          ))}
-                        </div>
-                      )}
+                    <div className="agy-panel rounded-2xl px-3.5 py-2.5 flex-1 min-h-0 overflow-y-auto agy-scroll">
+                      <div ref={messageMeasureRef} className="flex flex-col gap-2">
+                        <FormattedMessage
+                          content={island.summary || "Nenhuma atualização recente."}
+                          onOpenFile={handleOpenFile}
+                        />
+                        {hasFiles && (
+                          <div className="flex flex-col gap-1.5 pt-1">
+                            {island.generatedFiles.slice(0, 3).map((file) => (
+                              <FileAttachmentChip
+                                key={file.path}
+                                file={file}
+                                onOpen={handleOpenFile}
+                              />
+                            ))}
+                          </div>
+                        )}
+                      </div>
                     </div>
                   )}
 
@@ -1036,7 +1418,7 @@ export function DynamicIsland() {
                   <form
                     ref={composerRef}
                     onSubmit={handleSend}
-                    className="agy-composer rounded-2xl px-1.5 py-1.5 flex flex-col gap-1.5"
+                    className="shrink-0 agy-composer rounded-2xl px-1.5 py-1.5 flex flex-col gap-1.5"
                   >
                     <AnimatePresence initial={false}>
                       {attachedScreenshots.length > 0 && (
@@ -1076,9 +1458,10 @@ export function DynamicIsland() {
                       )}
                     </AnimatePresence>
 
-                    <div className="flex items-center gap-2">
+                    <div className="flex items-end gap-2">
                       {/* Ícone redondo de imagem à esquerda do input para capturar a tela */}
                       <button
+                        ref={cameraBtnRef}
                         type="button"
                         disabled={capturingScreen}
                         onClick={() => void handleCaptureScreenshot()}
@@ -1087,6 +1470,7 @@ export function DynamicIsland() {
                           setMascotFocusTarget({ x: 0.15, y: 0.25 });
                         }}
                         onMouseLeave={() => {
+                          nativeCameraHoveredRef.current = false;
                           setCameraBtnHovered(false);
                           if (!inputFocused && !chatPickerOpen) setMascotFocusTarget(null);
                         }}
@@ -1101,14 +1485,28 @@ export function DynamicIsland() {
                         <ImageIcon className="w-3.5 h-3.5 agy-text-secondary" />
                       </button>
 
-                      <input
+                      <textarea
                         ref={inputRef}
-                        type="text"
+                        rows={1}
                         value={promptText}
+                        onMouseDown={() => {
+                          invoke("focus_island").catch(() => {});
+                        }}
                         onChange={(e) => {
                           setPromptText(e.target.value);
+                          resizeTextarea(e.target);
                           trackInputCursor(e.target.value, e.target.selectionStart);
                           setTypingPulse((n) => n + 1);
+                        }}
+                        onKeyDown={(e) => {
+                          if (
+                            e.key === "Enter" &&
+                            !e.shiftKey &&
+                            !e.nativeEvent.isComposing
+                          ) {
+                            e.preventDefault();
+                            void handleSend();
+                          }
                         }}
                         onKeyUp={(e) =>
                           trackInputCursor(
@@ -1118,14 +1516,20 @@ export function DynamicIsland() {
                         }
                         onFocus={(e) => {
                           setInputFocused(true);
+                          resizeTextarea(e.target);
                           trackInputCursor(e.target.value, e.target.selectionStart);
                         }}
                         onBlur={() => {
                           setInputFocused(false);
                           if (!chatPickerOpen) setMascotFocusTarget(null);
                         }}
-                        placeholder="Peça algo ao Antigravity..."
-                        className="flex-1 min-w-0 bg-transparent text-[12.5px] agy-text placeholder:text-zinc-500 focus:outline-none"
+                        placeholder={
+                          isQueueMode
+                            ? "Enfileirar próxima mensagem..."
+                            : "Peça algo ao Antigravity..."
+                        }
+                        style={{ height: `${TEXTAREA_MIN_HEIGHT}px` }}
+                        className="flex-1 min-w-0 bg-transparent text-[12.5px] leading-[18px] py-[3px] agy-text placeholder:text-zinc-500 focus:outline-none resize-none overflow-y-auto agy-scroll"
                       />
 
                       <button
@@ -1136,25 +1540,135 @@ export function DynamicIsland() {
                             ? "bg-[#2F71E3] hover:bg-[#2560c7] cursor-pointer"
                             : "bg-[#2F71E3]/40 opacity-65 cursor-not-allowed"
                         }`}
-                        title="Enviar (Enter)"
+                        title={
+                          isQueueMode
+                            ? "Adicionar à fila (Enter) · Shift+Enter nova linha"
+                            : "Enviar (Enter) · Shift+Enter nova linha"
+                        }
                       >
                         <ArrowUp className="w-4 h-4 stroke-[2.25]" />
                       </button>
                     </div>
                   </form>
+
+                  {/* Pilha de mensagens acumuladas na fila, logo abaixo do input de envio */}
+                  <AnimatePresence initial={false}>
+                    {queuedMessages.length > 0 && (
+                      <motion.div
+                        initial={{ opacity: 0, height: 0 }}
+                        animate={{ opacity: 1, height: "auto" }}
+                        exit={{ opacity: 0, height: 0 }}
+                        transition={{ duration: 0.18, ease: EASE_OUT }}
+                        className="shrink-0 flex flex-col gap-1.5 overflow-hidden"
+                      >
+                        <div className="flex items-center justify-between gap-2 px-1">
+                          <div className="flex items-center gap-1.5 min-w-0">
+                            <span
+                              className={`h-1.5 w-1.5 rounded-full shrink-0 ${
+                                queuePaused
+                                  ? "bg-amber-400"
+                                  : "bg-[#2F71E3] animate-pulse"
+                              }`}
+                            />
+                            <span className="text-[10.5px] font-medium agy-text-muted truncate">
+                              Na fila ({queuedMessages.length}) ·{" "}
+                              {queuePaused
+                                ? "Envio pausado"
+                                : "aguardando conclusão"}
+                            </span>
+                          </div>
+
+                          <div className="flex items-center gap-1.5 shrink-0">
+                            {queuePaused && (
+                              <button
+                                type="button"
+                                onClick={handleResumeQueue}
+                                className="text-[10.5px] font-medium text-[#60a5fa] hover:underline cursor-pointer"
+                              >
+                                Retomar
+                              </button>
+                            )}
+                            {queuedMessages.length > 1 && (
+                              <button
+                                type="button"
+                                onClick={handleClearQueue}
+                                className="text-[10.5px] agy-text-subtle hover:agy-text transition-colors cursor-pointer"
+                              >
+                                Limpar
+                              </button>
+                            )}
+                          </div>
+                        </div>
+
+                        <div className="flex flex-col gap-1 max-h-[112px] overflow-y-auto agy-scroll pr-0.5">
+                          <AnimatePresence initial={false}>
+                            {queuedMessages.map((item, idx) => (
+                              <motion.div
+                                key={item.id}
+                                layout
+                                initial={{ opacity: 0, y: -6, scale: 0.98 }}
+                                animate={{ opacity: 1, y: 0, scale: 1 }}
+                                exit={{ opacity: 0, x: 10, scale: 0.96 }}
+                                transition={{ duration: 0.16, ease: EASE_OUT }}
+                                className="agy-panel rounded-xl px-2.5 py-1.5 flex items-start justify-between gap-2 border border-white/[0.06]"
+                              >
+                                <div className="flex items-start gap-2 min-w-0 flex-1">
+                                  <span className="mt-0.5 text-[10px] font-semibold px-1.5 py-[1px] rounded-md bg-[#2F71E3]/18 text-[#60a5fa] tabular-nums shrink-0">
+                                    #{idx + 1}
+                                  </span>
+                                  <div className="min-w-0 flex-1 flex flex-col gap-1">
+                                    <p className="text-[11.5px] leading-snug agy-text-secondary line-clamp-2 break-words whitespace-pre-wrap">
+                                      {item.text || "Captura de tela anexada"}
+                                    </p>
+                                    {item.attachments.length > 0 && (
+                                      <div className="flex items-center gap-1">
+                                        {item.attachments.slice(0, 2).map((shot) => (
+                                          <img
+                                            key={shot.id ?? shot.path}
+                                            src={shot.dataUrl}
+                                            alt={shot.name}
+                                            className="h-4 w-6 rounded object-cover border border-white/15"
+                                          />
+                                        ))}
+                                        <span className="text-[10px] agy-text-subtle">
+                                          {item.attachments.length}{" "}
+                                          {item.attachments.length === 1
+                                            ? "captura"
+                                            : "capturas"}
+                                        </span>
+                                      </div>
+                                    )}
+                                  </div>
+                                </div>
+
+                                <button
+                                  type="button"
+                                  onClick={() => handleRemoveQueuedMessage(item.id)}
+                                  title="Remover da fila"
+                                  aria-label="Remover da fila"
+                                  className="h-4 w-4 mt-0.5 shrink-0 rounded-md flex items-center justify-center agy-text-subtle hover:agy-text hover:bg-white/5 transition-colors cursor-pointer"
+                                >
+                                  <X className="w-2.5 h-2.5" />
+                                </button>
+                              </motion.div>
+                            ))}
+                          </AnimatePresence>
+                        </div>
+                      </motion.div>
+                    )}
+                  </AnimatePresence>
                 </>
               )}
 
               {/* Rodapé limpo */}
-              <div className="flex items-center justify-between gap-2 text-[10.5px] agy-text-subtle px-0.5">
+              <div className="shrink-0 flex items-center justify-between gap-2 text-[10.5px] agy-text-subtle px-0.5">
                 <span className="truncate">
                   {feedback
                     ? feedback
                     : island.connected
                       ? `Conectado · ${dragHint}`
-                      : `${dragHint} · Ctrl+Shift+Space`}
+                      : dragHint}
                 </span>
-                <span className="shrink-0 opacity-75">Ctrl+Shift+Space</span>
               </div>
             </motion.div>
           )}

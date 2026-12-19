@@ -8,7 +8,7 @@ const INITIAL_STATE: IslandState = {
   activityLabel: "Pronto",
   conversationId: null,
   title: "Antigravity",
-  summary: "Pronto para receber tarefas. Clique ou pressione Ctrl+Shift+Space.",
+  summary: "Pronto para receber tarefas.",
   generatedFiles: [],
   startedAt: null,
   activeTool: null,

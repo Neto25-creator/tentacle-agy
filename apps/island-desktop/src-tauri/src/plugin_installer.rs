@@ -71,6 +71,17 @@ CSRF="${ANTIGRAVITY_CSRF_TOKEN:-}"
 PROJECT_ID="${ANTIGRAVITY_PROJECT_ID:-}"
 TS="$(date -u +"%Y-%m-%dT%H:%M:%SZ" 2>/dev/null || echo "")"
 
+# Lê conversationId do JSON recebido via stdin quando disponível (contrato de hooks do Antigravity)
+if [ -z "$CID" ] && [ ! -t 0 ]; then
+  STDIN_RAW="$(cat 2>/dev/null || true)"
+  if [ -n "$STDIN_RAW" ]; then
+    PARSED_CID="$(printf '%s' "$STDIN_RAW" | sed -n 's/.*"conversationId"[[:space:]]*:[[:space:]]*"\([^"]*\)".*/\1/p' | head -n 1)"
+    if [ -n "$PARSED_CID" ]; then
+      CID="$PARSED_CID"
+    fi
+  fi
+fi
+
 PAYLOAD=$(printf '{"event":"%s","timestamp":"%s","conversationId":"%s","toolName":"%s","sessionContext":{"lsAddress":"%s","csrfToken":"%s","projectId":"%s"}}' \
   "$EVENT_NAME" "$TS" "$CID" "$TOOL_NAME" "$LS_ADDR" "$CSRF" "$PROJECT_ID")
 
@@ -195,22 +206,13 @@ pub fn install_plugin() -> Result<String, String> {
         }
     };
 
+    // Usa apenas hooks leves de ciclo de vida (SessionStart / Stop) para nunca interferir em PreToolUse.
+    // Todo o status de ferramentas e tarefas já é sincronizado nativamente via daemon hub_*.json + transcript.jsonl.
     let hooks_json = serde_json::json!({
         "dynamic-island-bridge": {
             "SessionStart": [
                 { "type": "command", "command": build_cmd("SessionStart"), "timeout": 3 }
             ],
-            "PreInvocation": [
-                { "type": "command", "command": build_cmd("PreInvocation"), "timeout": 3 }
-            ],
-            "PreToolUse": [{
-                "matcher": "*",
-                "hooks": [{ "type": "command", "command": build_cmd("PreToolUse"), "timeout": 3 }]
-            }],
-            "PostToolUse": [{
-                "matcher": "*",
-                "hooks": [{ "type": "command", "command": build_cmd("PostToolUse"), "timeout": 3 }]
-            }],
             "Stop": [
                 { "type": "command", "command": build_cmd("Stop"), "timeout": 3 }
             ]

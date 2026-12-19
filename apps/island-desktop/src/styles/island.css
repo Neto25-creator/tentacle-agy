@@ -103,9 +103,46 @@ body,
   font-variant-numeric: tabular-nums;
 }
 
+.line-clamp-1 {
+  display: -webkit-box;
+  -webkit-line-clamp: 1;
+  -webkit-box-orient: vertical;
+  overflow: hidden;
+}
+
+.line-clamp-2 {
+  display: -webkit-box;
+  -webkit-line-clamp: 2;
+  -webkit-box-orient: vertical;
+  overflow: hidden;
+}
+
 .line-clamp-3 {
   display: -webkit-box;
   -webkit-line-clamp: 3;
   -webkit-box-orient: vertical;
   overflow: hidden;
+}
+
+.agy-scroll {
+  scrollbar-width: thin;
+  scrollbar-color: rgba(161, 161, 170, 0.35) transparent;
+}
+
+.agy-scroll::-webkit-scrollbar {
+  width: 4px;
+  height: 4px;
+}
+
+.agy-scroll::-webkit-scrollbar-track {
+  background: transparent;
+}
+
+.agy-scroll::-webkit-scrollbar-thumb {
+  background: rgba(161, 161, 170, 0.32);
+  border-radius: 9999px;
+}
+
+.agy-scroll::-webkit-scrollbar-thumb:hover {
+  background: rgba(161, 161, 170, 0.5);
 }

@@ -160,7 +160,7 @@ Controladas por um timer de inatividade (ex.: sem `mousemove` próximo e com `st
 | Grupo | Animações | Comportamento |
 | :--- | :--- | :--- |
 | **Por clique (aleatório)** | `hide_peek`, `ink_puff`, `camouflage`, `blow_bubbles`, `levitate_pill` | Sem repetição consecutiva; 3+ cliques em `< 1,2s` ativa *easter egg* `rapid_click_blush` (bochechas rosadas + gelatina) |
-| **Passivas (ocioso)** | `yawn_stretch`, `blow_bubbles`, `camouflage` | Dispara após ~10s parado (cooldown de ~10s entre animações); **cochilo (`sleepy_nap`)** após ~90s; **curioso com cursor (`cursor_poke`)** após 2,2s parado perto do mascote |
+| **Passivas (ocioso)** | `yawn_stretch`, `blow_bubbles`, `camouflage`, `hide_peek` | Dispara após ~10s parado (cooldown de ~10s entre animações); **cochilo (`sleepy_nap`)** após ~90s; **curioso com cursor (`cursor_poke`)** após 2,2s parado perto do mascote |
 | **Status do Antigravity** | `Pensando/Pesquisando`, `Editando/Buildando/Executando`, `Debugando/Erro`, `waiting_user`, transição `running → idle` | Reage automaticamente sem interferir em animações de clique ou no modo detetive |
 | **Pílula expandida** | Modo detetive com lupa | Cresce `1.44x`, puxa a lupa, amplia o olho direito e acompanha digitação/menu |
 

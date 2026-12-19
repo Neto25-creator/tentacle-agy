@@ -6,7 +6,7 @@ mod win32;
 
 use state::{
     infer_activity_from_text, now_ms, AgentVisualState, AppSharedState, ConversationOption,
-    HitboxConfig, IslandState,
+    HitboxConfig, IslandState, QueueSnapshot, QueuedAttachment, QueuedPrompt,
 };
 use std::time::Duration;
 use tauri::{
@@ -20,6 +20,16 @@ use tauri_plugin_global_shortcut::{Code, GlobalShortcutExt, Modifiers, Shortcut,
 async fn get_island_state(shared: State<'_, AppSharedState>) -> Result<IslandState, String> {
     let guard = shared.read().await;
     Ok(guard.island.clone())
+}
+
+#[derive(serde::Serialize, Clone)]
+#[serde(rename_all = "camelCase")]
+struct CursorHoverPayload {
+    over_pill: bool,
+    over_mascot: bool,
+    over_island: bool,
+    x: f64,
+    y: f64,
 }
 
 #[tauri::command]
@@ -40,9 +50,9 @@ async fn set_ui_hitbox(
     }
 
     if let Some(window) = app.get_webview_window("main") {
-        win32::set_no_activate(&window, !expanded);
-        if expanded {
-            let _ = window.set_ignore_cursor_events(false);
+        // Mantém sem roubar foco ao expandir por hover; o foco real só ocorre quando o usuário clica no input (focus_island)
+        if !expanded {
+            win32::set_no_activate(&window, true);
         }
     }
     Ok(())
@@ -104,11 +114,11 @@ async fn capture_screen(app: tauri::AppHandle) -> Result<CapturedScreenshot, Str
     let thumb_path = dir.join(format!("thumb-{}.jpg", ts));
     let thumb_str = thumb_path.to_string_lossy().to_string();
 
-    // 1. Oculta a janela pelo menor tempo possível (~30ms + captura) para ignorar a pílula
+    // 1. Oculta a janela brevemente (~80ms) para o compositor do SO remover a pílula da tela inteira
     if let Some(ref w) = window {
         win32::set_window_visible_no_focus(w, false);
     }
-    tokio::time::sleep(Duration::from_millis(30)).await;
+    tokio::time::sleep(Duration::from_millis(80)).await;
 
     let capture_res: Result<(), String> = {
         #[cfg(windows)]
@@ -142,8 +152,9 @@ async fn capture_screen(app: tauri::AppHandle) -> Result<CapturedScreenshot, Str
 
         #[cfg(target_os = "macos")]
         {
+            // Captura a tela principal inteira absoluta em PNG sem som (-x -m -t png)
             std::process::Command::new("screencapture")
-                .args(["-x", &out_str])
+                .args(["-x", "-m", "-t", "png", &out_str])
                 .status()
                 .map_err(|e| format!("Falha ao capturar tela: {}", e))
                 .and_then(|s| {
@@ -243,36 +254,56 @@ async fn capture_screen(app: tauri::AppHandle) -> Result<CapturedScreenshot, Str
     })
 }
 
-#[tauri::command]
-async fn send_quick_prompt(
-    app: tauri::AppHandle,
-    shared: State<'_, AppSharedState>,
-    text: String,
-    attachments: Option<Vec<String>>,
+#[derive(serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+struct EnqueueOutcome {
+    status: String,
+    conversation_id: Option<String>,
+    queue_length: usize,
+}
+
+async fn dispatch_prompt_internal(
+    app: &tauri::AppHandle,
+    shared: &AppSharedState,
+    text: &str,
+    attached_paths: &[String],
 ) -> Result<String, String> {
     let trimmed = text.trim();
-    let attached_paths: Vec<String> = attachments
-        .unwrap_or_default()
-        .into_iter()
-        .map(|s| s.trim().to_string())
-        .filter(|s| !s.is_empty())
-        .collect();
-
     if trimmed.is_empty() && attached_paths.is_empty() {
         return Err("Digite uma mensagem ou anexe uma captura antes de enviar.".to_string());
     }
 
-    let session = {
+    let (mut session, preferred_cid) = {
         let guard = shared.read().await;
-        guard.session.clone()
+        (
+            guard.session.clone(),
+            guard
+                .selected_conversation_id
+                .clone()
+                .or_else(|| guard.island.conversation_id.clone()),
+        )
     };
 
     let client = reqwest::Client::new();
+
+    // Herda automaticamente o projectId real da conversa ativa/selecionada para não cair em "outside-of-project"
+    if let Some(resolved_pid) = antigravity_api::resolve_active_project_id(
+        &client,
+        &session,
+        preferred_cid.as_deref(),
+    )
+    .await
+    {
+        session.project_id = Some(resolved_pid.clone());
+        let mut guard = shared.write().await;
+        guard.session.project_id = Some(resolved_pid);
+    }
+
     let cid = antigravity_api::create_quick_conversation_with_attachments(
         &client,
         &session,
         trimmed,
-        &attached_paths,
+        attached_paths,
         Some("flash"),
     )
     .await?;
@@ -299,18 +330,171 @@ async fn send_quick_prompt(
         guard.island.conversation_id = Some(cid.clone());
         guard.island.title = display_title;
         guard.island.summary = if attached_paths.is_empty() {
-            "Nova tarefa enviada pela Dynamic Island…".to_string()
+            "Nova tarefa enviada pelo Tentacle…".to_string()
         } else {
-            "Nova tarefa com captura de tela enviada pela Dynamic Island…".to_string()
+            "Nova tarefa com captura de tela enviada pelo Tentacle…".to_string()
         };
         guard.island.started_at = Some(now);
         guard.island.updated_at = now;
-        guard.demo_until_ms = now + 12_000;
+        guard.demo_until_ms = now + 4_500;
+        if cid != "created" {
+            guard.dispatched_conversation_id = Some(cid.clone());
+            if guard.selected_conversation_id.is_some() {
+                guard.selected_conversation_id = Some(cid.clone());
+            }
+        }
         guard.island.clone()
     };
 
     let _ = app.emit("island-state-changed", &snapshot);
     Ok(cid)
+}
+
+#[tauri::command]
+async fn send_quick_prompt(
+    app: tauri::AppHandle,
+    shared: State<'_, AppSharedState>,
+    text: String,
+    attachments: Option<Vec<String>>,
+) -> Result<String, String> {
+    let attached_paths: Vec<String> = attachments
+        .unwrap_or_default()
+        .into_iter()
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+        .collect();
+
+    dispatch_prompt_internal(&app, shared.inner(), &text, &attached_paths).await
+}
+
+#[tauri::command]
+async fn enqueue_or_send_prompt(
+    app: tauri::AppHandle,
+    shared: State<'_, AppSharedState>,
+    text: String,
+    attachments: Option<Vec<QueuedAttachment>>,
+) -> Result<EnqueueOutcome, String> {
+    let trimmed = text.trim().to_string();
+    let cleaned_attachments: Vec<QueuedAttachment> = attachments
+        .unwrap_or_default()
+        .into_iter()
+        .filter(|a| !a.path.trim().is_empty())
+        .collect();
+
+    if trimmed.is_empty() && cleaned_attachments.is_empty() {
+        return Err("Digite uma mensagem ou anexe uma captura antes de enviar.".to_string());
+    }
+
+    let now = now_ms();
+    let should_queue = {
+        let mut guard = shared.write().await;
+        let is_busy = guard.island.status == AgentVisualState::Running
+            || guard.island.status == AgentVisualState::WaitingUser
+            || guard.is_dispatching_prompt
+            || !guard.prompt_queue.is_empty()
+            || now < guard.demo_until_ms;
+
+        if is_busy {
+            let item = QueuedPrompt {
+                id: format!("msg-{}-{}", now, guard.prompt_queue.len() + 1),
+                text: trimmed.clone(),
+                attachments: cleaned_attachments.clone(),
+                created_at: now,
+            };
+            guard.prompt_queue.push_back(item);
+            guard.queue_paused = false;
+            guard.queue_last_error = None;
+            let snap = guard.queue_snapshot();
+            let len = snap.items.len();
+            drop(guard);
+            let _ = app.emit("prompt-queue-changed", &snap);
+            return Ok(EnqueueOutcome {
+                status: "queued".to_string(),
+                conversation_id: None,
+                queue_length: len,
+            });
+        } else {
+            guard.is_dispatching_prompt = true;
+            false
+        }
+    };
+
+    let _ = should_queue;
+    let paths: Vec<String> = cleaned_attachments
+        .iter()
+        .map(|a| a.path.trim().to_string())
+        .collect();
+
+    let res = dispatch_prompt_internal(&app, shared.inner(), &trimmed, &paths).await;
+    {
+        let mut guard = shared.write().await;
+        guard.is_dispatching_prompt = false;
+    }
+
+    match res {
+        Ok(cid) => Ok(EnqueueOutcome {
+            status: "sent".to_string(),
+            conversation_id: Some(cid),
+            queue_length: 0,
+        }),
+        Err(err) => Err(err),
+    }
+}
+
+#[tauri::command]
+async fn get_prompt_queue(shared: State<'_, AppSharedState>) -> Result<QueueSnapshot, String> {
+    let guard = shared.read().await;
+    Ok(guard.queue_snapshot())
+}
+
+#[tauri::command]
+async fn remove_queued_prompt(
+    app: tauri::AppHandle,
+    shared: State<'_, AppSharedState>,
+    id: String,
+) -> Result<QueueSnapshot, String> {
+    let snap = {
+        let mut guard = shared.write().await;
+        guard.prompt_queue.retain(|item| item.id != id);
+        if guard.prompt_queue.is_empty() {
+            guard.queue_paused = false;
+            guard.queue_last_error = None;
+        }
+        guard.queue_snapshot()
+    };
+    let _ = app.emit("prompt-queue-changed", &snap);
+    Ok(snap)
+}
+
+#[tauri::command]
+async fn clear_prompt_queue(
+    app: tauri::AppHandle,
+    shared: State<'_, AppSharedState>,
+) -> Result<QueueSnapshot, String> {
+    let snap = {
+        let mut guard = shared.write().await;
+        guard.prompt_queue.clear();
+        guard.queue_paused = false;
+        guard.queue_last_error = None;
+        guard.queue_snapshot()
+    };
+    let _ = app.emit("prompt-queue-changed", &snap);
+    Ok(snap)
+}
+
+#[tauri::command]
+async fn resume_prompt_queue(
+    app: tauri::AppHandle,
+    shared: State<'_, AppSharedState>,
+) -> Result<QueueSnapshot, String> {
+    let snap = {
+        let mut guard = shared.write().await;
+        guard.queue_paused = false;
+        guard.queue_last_error = None;
+        guard.queue_snapshot()
+    };
+    let _ = app.emit("prompt-queue-changed", &snap);
+    Ok(snap)
 }
 
 #[tauri::command]
@@ -459,6 +643,8 @@ async fn select_conversation(
     let session = {
         let mut guard = shared.write().await;
         guard.selected_conversation_id = conversation_id.clone();
+        guard.dispatched_conversation_id = None;
+        guard.demo_until_ms = 0;
         guard.session.clone()
     };
 
@@ -611,13 +797,15 @@ pub fn run() {
                     let _ = window.set_ignore_cursor_events(true);
                 }
 
-                // Task 1: Rastreador de cursor (25ms) para click-through preciso + olhar do mascote
+                // Task 1: Rastreador global de cursor (25ms) para click-through preciso, hover sem foco e olhar do mascote
                 let win_clone = window.clone();
                 let app_cursor = app_handle.clone();
                 let shared_cursor = shared.clone();
                 tauri::async_runtime::spawn(async move {
                     let mut currently_ignoring = supports_cursor;
                     let mut last_sent_cursor: (i32, i32) = (0, 0);
+                    let mut last_hover_state: (bool, bool, bool) = (false, false, false);
+                    let mut last_hover_local: (f64, f64) = (-1000.0, -1000.0);
                     loop {
                         tokio::time::sleep(Duration::from_millis(25)).await;
                         let (hitbox, is_dragging) = {
@@ -641,30 +829,83 @@ pub fn run() {
                             let Some((cx, cy)) = win32::get_cursor_pos_scaled(scale) else {
                                 continue;
                             };
-                            let hit_w = ((hitbox.width + 24.0) * scale) as i32;
-                            let hit_h = ((hitbox.height + 24.0) * scale) as i32;
-                            let top_pad = (24.0 * scale) as i32;
 
-                            let left = win_pos.x + (win_size.width as i32 - hit_w) / 2;
-                            let right = left + hit_w;
-                            let top = win_pos.y + top_pad;
-                            let bottom = top + hit_h;
+                            // Geometria lógica exata do grupo centralizado: [Mascote 44px + gap 12px + Pílula 180/336px] em y=40px
+                            let win_w_logical = win_size.width as f64 / scale;
+                            let pill_w = if hitbox.expanded { 336.0 } else { 180.0 };
+                            let pill_h = if hitbox.expanded {
+                                hitbox.height.max(120.0)
+                            } else {
+                                36.0
+                            };
+                            let group_w = 44.0 + 12.0 + pill_w;
+                            let group_left = (win_w_logical - group_w) / 2.0;
 
-                            let inside = cx >= left && cx <= right && cy >= top && cy <= bottom;
-                            let should_ignore = !inside;
+                            let local_x = (cx - win_pos.x) as f64 / scale;
+                            let local_y = (cy - win_pos.y) as f64 / scale;
+
+                            let mascot_left = group_left - 14.0;
+                            let mascot_right = group_left + 52.0;
+                            let mascot_top = 26.0;
+                            let mascot_bottom = 104.0;
+                            let over_mascot = local_x >= mascot_left
+                                && local_x <= mascot_right
+                                && local_y >= mascot_top
+                                && local_y <= mascot_bottom;
+
+                            let pill_left = group_left + 56.0;
+                            let pill_right = pill_left + pill_w;
+                            let pill_top = 40.0;
+                            let pill_bottom = pill_top + pill_h;
+                            let pill_pad = if hitbox.expanded { 8.0 } else { 6.0 };
+                            let over_pill = local_x >= pill_left - pill_pad
+                                && local_x <= pill_right + pill_pad
+                                && local_y >= pill_top - pill_pad
+                                && local_y <= pill_bottom + pill_pad;
+
+                            // Ponte entre mascote e pílula para não perder hover ao mover o cursor entre eles
+                            let over_bridge = local_x >= group_left + 42.0
+                                && local_x <= pill_left + 4.0
+                                && local_y >= 34.0
+                                && local_y <= 94.0;
+
+                            let over_island = over_pill || over_mascot || over_bridge;
+                            let should_ignore = !over_island;
 
                             if should_ignore != currently_ignoring {
                                 let _ = win_clone.set_ignore_cursor_events(should_ignore);
                                 currently_ignoring = should_ignore;
                             }
 
-                            // Envia posição relativa do cursor para os olhos do mascote acompanharem o mouse
+                            // Emite hover global sempre que o estado mudar OU enquanto o mouse se move sobre a ilha
+                            // (permite expandir/interagir sem clicar antes e sem roubar foco de outros apps!)
+                            let next_hover_state = (over_pill, over_mascot, over_island);
+                            let moved_inside = over_island
+                                && ((local_x - last_hover_local.0).abs() >= 2.0
+                                    || (local_y - last_hover_local.1).abs() >= 2.0);
+                            if next_hover_state != last_hover_state || moved_inside {
+                                last_hover_state = next_hover_state;
+                                last_hover_local = (local_x, local_y);
+                                let _ = app_cursor.emit(
+                                    "island-cursor-hover",
+                                    CursorHoverPayload {
+                                        over_pill,
+                                        over_mascot,
+                                        over_island,
+                                        x: local_x,
+                                        y: local_y,
+                                    },
+                                );
+                            }
+
+                            // Envia posição relativa do cursor para os olhos do mascote (à esquerda da pílula) acompanharem o mouse
                             if (cx - last_sent_cursor.0).abs() >= 3
                                 || (cy - last_sent_cursor.1).abs() >= 3
                             {
                                 last_sent_cursor = (cx, cy);
-                                let mascot_center_x = right - (20.0 * scale) as i32;
-                                let mascot_center_y = top + (22.0 * scale) as i32;
+                                let mascot_center_x =
+                                    win_pos.x + ((group_left + 22.0) * scale) as i32;
+                                let mascot_center_y = win_pos.y + (64.0 * scale) as i32;
                                 let dx = ((cx - mascot_center_x) as f64 / (320.0 * scale))
                                     .clamp(-1.0, 1.0);
                                 let dy = ((cy - mascot_center_y) as f64 / (260.0 * scale))
@@ -723,13 +964,14 @@ pub fn run() {
 
                 loop {
                     let now = now_ms();
-                    let (is_running, session, pending_tool, selected_id) = {
+                    let (is_running, session, pending_tool, selected_id, dispatched_id) = {
                         let guard = shared_poll.read().await;
                         (
                             guard.island.status == AgentVisualState::Running,
                             guard.session.clone(),
                             guard.last_pre_tool.clone(),
                             guard.selected_conversation_id.clone(),
+                            guard.dispatched_conversation_id.clone(),
                         )
                     };
 
@@ -751,21 +993,28 @@ pub fn run() {
                     }
 
                     // 2. Consulta ConversationService (com descoberta automática local) + transcript.jsonl
+                    let effective_selected_id = selected_id.as_deref().or(dispatched_id.as_deref());
                     let api_conv = antigravity_api::fetch_conversation(
                         &client,
                         &session,
-                        selected_id.as_deref(),
+                        effective_selected_id,
                     )
                     .await;
 
-                    let target_cid = selected_id
-                        .as_deref()
+                    let target_cid = effective_selected_id
                         .or_else(|| api_conv.as_ref().map(|c| c.id.as_str()));
                     let snap = antigravity_api::scan_transcript(target_cid);
 
                     if snap.is_some() || api_conv.is_some() {
                         let maybe_emit = {
                             let mut guard = shared_poll.write().await;
+
+                            // Guarda o projectId real descoberto na API para envios futuros caírem no projeto certo
+                            if let Some(ref pid) = api_conv.as_ref().and_then(|c| c.project_id.clone()) {
+                                guard.session.project_id = Some(pid.clone());
+                            }
+
+                            let has_api_state = api_conv.is_some();
                             let api_running = api_conv
                                 .as_ref()
                                 .map(|c| c.run_state == "RUN_STATE_RUNNING")
@@ -799,15 +1048,26 @@ pub fn run() {
                                 .map(|s| s.generated_files.clone())
                                 .unwrap_or_default();
 
-                            // Prioridade estrita: se houver task rodando na API ou no transcript, nunca exibir "Pronto"
+                            // Quando a API oficial está acessível, seu runState é fonte de verdade (evita falso positivo
+                            // de daemons em background travarem a fila de mensagens)
+                            let effective_running = if has_api_state {
+                                api_running
+                            } else {
+                                snap_status == AgentVisualState::Running
+                            };
+
+                            let in_dispatch_grace = now < guard.demo_until_ms
+                                && guard.island.status == AgentVisualState::Running;
                             let (new_status, new_label) =
                                 if guard.island.status == AgentVisualState::WaitingUser
-                                    && (api_running || snap_status == AgentVisualState::WaitingUser)
+                                    && (effective_running || snap_status == AgentVisualState::WaitingUser)
                                 {
                                     (AgentVisualState::WaitingUser, "Aguardando você".to_string())
                                 } else if snap_status == AgentVisualState::WaitingUser {
                                     (AgentVisualState::WaitingUser, "Aguardando você".to_string())
-                                } else if api_running || snap_status == AgentVisualState::Running {
+                                } else if effective_running {
+                                    // O Antigravity já refletiu a execução real: encerra a janela de graça inicial
+                                    guard.demo_until_ms = 0;
                                     let lbl = if snap_status == AgentVisualState::Running {
                                         snap.as_ref()
                                             .map(|s| s.activity_label.clone())
@@ -819,27 +1079,49 @@ pub fn run() {
                                         ))
                                     };
                                     (AgentVisualState::Running, lbl)
+                                } else if in_dispatch_grace {
+                                    // Aguarda brevemente o daemon do Antigravity iniciar o prompt recém-enviado
+                                    // sem disparar o próximo item da fila prematuramente
+                                    (
+                                        AgentVisualState::Running,
+                                        guard.island.activity_label.clone(),
+                                    )
                                 } else {
                                     (AgentVisualState::Idle, "Pronto".to_string())
                                 };
 
-                            let new_cid = snap
-                                .as_ref()
-                                .map(|s| s.conversation_id.clone())
-                                .or_else(|| api_conv.as_ref().map(|c| c.id.clone()));
+                            let new_cid = if in_dispatch_grace && !effective_running {
+                                guard.island.conversation_id.clone()
+                            } else {
+                                api_conv
+                                    .as_ref()
+                                    .map(|c| c.id.clone())
+                                    .or_else(|| snap.as_ref().map(|s| s.conversation_id.clone()))
+                            };
+
+                            let effective_title = if in_dispatch_grace && !effective_running {
+                                guard.island.title.clone()
+                            } else {
+                                new_title
+                            };
+                            let effective_summary = if in_dispatch_grace && !effective_running {
+                                guard.island.summary.clone()
+                            } else {
+                                new_summary
+                            };
 
                             let changed = guard.island.status != new_status
                                 || guard.island.activity_label != new_label
-                                || guard.island.title != new_title
-                                || guard.island.summary != new_summary
+                                || guard.island.title != effective_title
+                                || guard.island.summary != effective_summary
                                 || guard.island.generated_files != new_files
                                 || guard.island.conversation_id != new_cid
                                 || !guard.island.connected;
 
                             guard.island.connected = true;
                             guard.island.conversation_id = new_cid;
-                            guard.island.title = new_title;
-                            guard.island.summary = new_summary;
+                            guard.island.title = effective_title;
+                            guard.island.summary = effective_summary;
                             guard.island.generated_files = new_files;
                             guard.island.active_tool =
                                 snap.as_ref().and_then(|s| s.active_tool.clone());
@@ -851,6 +1133,8 @@ pub fn run() {
                             } else if new_status == AgentVisualState::Idle {
                                 guard.island.started_at = None;
                                 guard.last_pre_tool = None;
+                                guard.dispatched_conversation_id = None;
+                                guard.demo_until_ms = 0;
                             }
                             guard.island.status = new_status;
                             guard.island.activity_label = new_label;
@@ -868,6 +1152,64 @@ pub fn run() {
                         }
                     }
 
+                    // 3. Motor nativo da fila FIFO em Rust: dispara o próximo item assim que ficar Idle,
+                    // mesmo quando a janela do Tentacle estiver oculta (sem depender de timers do WebView/App Nap)
+                    let next_queued: Option<(QueuedPrompt, QueueSnapshot)> = {
+                        let mut guard = shared_poll.write().await;
+                        let now_q = now_ms();
+                        if guard.island.status == AgentVisualState::Idle
+                            && !guard.is_dispatching_prompt
+                            && !guard.queue_paused
+                            && now_q >= guard.demo_until_ms
+                        {
+                            if let Some(item) = guard.prompt_queue.pop_front() {
+                                guard.is_dispatching_prompt = true;
+                                Some((item, guard.queue_snapshot()))
+                            } else {
+                                None
+                            }
+                        } else {
+                            None
+                        }
+                    };
+
+                    if let Some((item, after_pop_snap)) = next_queued {
+                        let _ = app_poll.emit("prompt-queue-changed", &after_pop_snap);
+                        let paths: Vec<String> = item
+                            .attachments
+                            .iter()
+                            .map(|a| a.path.trim().to_string())
+                            .collect();
+                        let dispatch_res = dispatch_prompt_internal(
+                            &app_poll,
+                            &shared_poll,
+                            &item.text,
+                            &paths,
+                        )
+                        .await;
+
+                        let maybe_err_snap = {
+                            let mut guard = shared_poll.write().await;
+                            guard.is_dispatching_prompt = false;
+                            match dispatch_res {
+                                Ok(_) => {
+                                    guard.queue_last_error = None;
+                                    None
+                                }
+                                Err(err) => {
+                                    guard.prompt_queue.push_front(item);
+                                    guard.queue_paused = true;
+                                    guard.queue_last_error = Some(err);
+                                    Some(guard.queue_snapshot())
+                                }
+                            }
+                        };
+
+                        if let Some(err_snap) = maybe_err_snap {
+                            let _ = app_poll.emit("prompt-queue-changed", &err_snap);
+                        }
+                    }
+
                     tokio::time::sleep(Duration::from_millis(1500)).await;
                 }
             });
@@ -880,6 +1222,11 @@ pub fn run() {
             focus_island,
             capture_screen,
             send_quick_prompt,
+            enqueue_or_send_prompt,
+            get_prompt_queue,
+            remove_queued_prompt,
+            clear_prompt_queue,
+            resume_prompt_queue,
             open_antigravity,
             open_file,
             start_window_drag,

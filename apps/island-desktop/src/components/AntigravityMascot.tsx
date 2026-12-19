@@ -16,6 +16,7 @@ const PASSIVE_POOL: ClickAnimation[] = [
   "yawn_stretch",
   "blow_bubbles",
   "camouflage",
+  "hide_peek",
 ];
 
 const PASSIVE_FIRST_DELAY_MS = 10_000;
@@ -136,6 +137,8 @@ export function AntigravityMascot({
 
   const mountedRef = useRef(true);
   const hoveredRef = useRef(false);
+  const domHoveredRef = useRef(false);
+  const nativeHoveredRef = useRef(false);
   const expandedRef = useRef(isPillExpanded);
   const cameraModeRef = useRef(false);
   const focusTargetRef = useRef(focusTarget);
@@ -236,6 +239,23 @@ export function AntigravityMascot({
       clearCuriousPoke();
     }
   }, [hovered, wakeFromSleep, clearCuriousPoke]);
+
+  // Recebe hover global do Rust para reagir ao cursor mesmo sem clicar antes na janela do Tentacle
+  useEffect(() => {
+    const unlistenHover = listen<{ overMascot: boolean }>(
+      "island-cursor-hover",
+      (event) => {
+        const overMascot = Boolean(event.payload?.overMascot);
+        if (overMascot !== nativeHoveredRef.current) {
+          nativeHoveredRef.current = overMascot;
+          setHovered(domHoveredRef.current || nativeHoveredRef.current);
+        }
+      },
+    );
+    return () => {
+      unlistenHover.then((fn) => fn()).catch(() => {});
+    };
+  }, []);
 
   useEffect(() => {
     pillWidthRef.current = pillWidth;
@@ -1133,8 +1153,14 @@ export function AntigravityMascot({
       ref={buttonRef}
       type="button"
       aria-label="Mascote Antigravity"
-      onMouseEnter={() => setHovered(true)}
-      onMouseLeave={() => setHovered(false)}
+      onMouseEnter={() => {
+        domHoveredRef.current = true;
+        setHovered(true);
+      }}
+      onMouseLeave={() => {
+        domHoveredRef.current = false;
+        setHovered(nativeHoveredRef.current);
+      }}
       onMouseDown={onRightMouseDown}
       onContextMenu={(e) => e.preventDefault()}
       onClick={handleClick}

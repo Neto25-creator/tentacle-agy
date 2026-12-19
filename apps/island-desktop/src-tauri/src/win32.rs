@@ -19,10 +19,11 @@ pub fn position_top_center(window: &WebviewWindow) {
         let mon_size = monitor.size();
         let scale = monitor.scale_factor();
 
-        // Ocupa 100% da largura do monitor principal no topo (mantendo click-through nas áreas transparentes)
-        // para que o tentáculo de abertura sempre comece exatamente na borda esquerda real da tela
-        // independentemente da resolução do monitor.
-        let target_h = (390.0 * scale) as u32;
+        // Ocupa 100% da largura e até 86% da altura do monitor principal (mantendo click-through nas áreas transparentes)
+        // para que o tentáculo comece na borda esquerda e a pílula expandida possa crescer até 75% da tela sem cortes.
+        let target_h = ((mon_size.height as f64) * 0.86)
+            .max(640.0 * scale)
+            .min(mon_size.height as f64) as u32;
         let _ = window.set_size(tauri::PhysicalSize::new(mon_size.width, target_h));
         let _ = window.set_position(tauri::PhysicalPosition::new(mon_pos.x, mon_pos.y));
     }
@@ -52,7 +53,38 @@ pub fn apply_tool_window_style(window: &WebviewWindow) {
 }
 
 #[cfg(not(windows))]
-pub fn apply_tool_window_style(_window: &WebviewWindow) {}
+pub fn apply_tool_window_style(window: &WebviewWindow) {
+    // Mantém a ilha flutuando em todos os Spaces/telas cheias do macOS sem trocar de área de trabalho
+    let _ = window.set_visible_on_all_workspaces(true);
+
+    #[cfg(target_os = "macos")]
+    {
+        if let Ok(ns_win) = window.ns_window() {
+            let ns_win_ptr = ns_win as *mut std::ffi::c_void;
+            if !ns_win_ptr.is_null() {
+                unsafe {
+                    let _pool = AutoreleasePool::new();
+                    let sel_accepts_mouse_moved = sel_registerName(
+                        b"setAcceptsMouseMovedEvents:\0".as_ptr() as *const std::ffi::c_char,
+                    );
+                    let sel_hides_on_deactivate = sel_registerName(
+                        b"setHidesOnDeactivate:\0".as_ptr() as *const std::ffi::c_char,
+                    );
+                    let msg_send_bool: unsafe extern "C" fn(
+                        *mut std::ffi::c_void,
+                        *const std::ffi::c_void,
+                        i8,
+                    ) = std::mem::transmute(objc_msgSend as *const ());
+
+                    // Permite rastrear movimento do mouse sem precisar clicar antes na janela
+                    msg_send_bool(ns_win_ptr, sel_accepts_mouse_moved, 1);
+                    // Garante que a ilha não suma quando outro aplicativo estiver em foco
+                    msg_send_bool(ns_win_ptr, sel_hides_on_deactivate, 0);
+                }
+            }
+        }
+    }
+}
 
 #[cfg(windows)]
 pub fn set_no_activate(window: &WebviewWindow, no_activate: bool) {
