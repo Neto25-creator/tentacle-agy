@@ -2,7 +2,7 @@
   <img src="./octopus-agy-icon.png" alt="Tentacle App Icon" width="124" height="124" />
   <h1>Tentacle</h1>
   <p>
-    <strong>Uma Dynamic Island flutuante com mascote polvo interativo integrada em tempo real ao Antigravity.</strong>
+    <strong>Trabalhe com o Antigravity sem sair do foco da sua tela atual. Tentacle, uma ilha dinâmica para o AGY</strong>
   </p>
   <p>
     <img src="https://img.shields.io/badge/Tauri-v2-24C8DB?style=flat-square&logo=tauri&logoColor=white" alt="Tauri v2" />
@@ -16,7 +16,7 @@
   <br />
   <img src="./docs/gifs/startup-tentacle.gif" alt="Abertura do Tentacle trazendo a Dynamic Island" width="660" />
   <br />
-  <sub><em>Ao abrir o aplicativo, um tentáculo contínuo traz a pílula enrolada em espiral, desenrola progressivamente e revela o mascote.</em></sub>
+  <sub><em>Sem sair da sua tela atual.</em></sub>
 </div>
 
 ---
