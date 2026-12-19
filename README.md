@@ -15,12 +15,12 @@
   </p>
 
   <p>
-    <a href="https://github.com/Neto25-creator/tentacle-agy/releases/download/v0.1.0/Tentacle_0.1.0_aarch64.dmg">
-      <img src="https://img.shields.io/badge/Download%20macOS%20(.dmg)-v0.1.0-111114?style=for-the-badge&logo=apple&logoColor=white" alt="Download macOS" />
+    <a href="https://github.com/Neto25-creator/tentacle-agy/releases/download/v0.1.1/Tentacle_0.1.1_aarch64.dmg">
+      <img src="https://img.shields.io/badge/Download%20macOS%20(.dmg)-v0.1.1-111114?style=for-the-badge&logo=apple&logoColor=white" alt="Download macOS" />
     </a>
     &nbsp;
-    <a href="https://github.com/Neto25-creator/tentacle-agy/releases/download/v0.1.0/Tentacle.exe">
-      <img src="https://img.shields.io/badge/Download%20Windows%20(.exe)-v0.1.0-2F71E3?style=for-the-badge&logo=windows&logoColor=white" alt="Download Windows" />
+    <a href="https://github.com/Neto25-creator/tentacle-agy/releases/download/v0.1.1/Tentacle.exe">
+      <img src="https://img.shields.io/badge/Download%20Windows%20(.exe)-v0.1.1-2F71E3?style=for-the-badge&logo=windows&logoColor=white" alt="Download Windows" />
     </a>
   </p>
 
@@ -32,14 +32,14 @@
 
 ---
 
-## Download (v0.1.0)
+## Download (v0.1.1)
 
-Baixe o executável pronto na [página de Releases](https://github.com/Neto25-creator/tentacle-agy/releases/tag/v0.1.0):
+Baixe o executável pronto na [página de Releases](https://github.com/Neto25-creator/tentacle-agy/releases/tag/v0.1.1):
 
 | Sistema | Download direto | Instalação rápida |
 | :--- | :--- | :--- |
-| **macOS** (Apple Silicon) | [Tentacle_0.1.0_aarch64.dmg](https://github.com/Neto25-creator/tentacle-agy/releases/download/v0.1.0/Tentacle_0.1.0_aarch64.dmg) | Arraste para **Aplicativos**. Se o macOS mostrar aviso de app não verificado, execute `xattr -cr /Applications/Tentacle.app` no Terminal. |
-| **Windows** (`x86_64`) | [Tentacle.exe](https://github.com/Neto25-creator/tentacle-agy/releases/download/v0.1.0/Tentacle.exe) | Execute diretamente. Se o SmartScreen aparecer, clique em **Mais informações → Executar assim mesmo**. |
+| **macOS** (Apple Silicon) | [Tentacle_0.1.1_aarch64.dmg](https://github.com/Neto25-creator/tentacle-agy/releases/download/v0.1.1/Tentacle_0.1.1_aarch64.dmg) | Arraste para **Aplicativos**. Se o macOS mostrar aviso de app não verificado, execute `xattr -cr /Applications/Tentacle.app` no Terminal. |
+| **Windows** (`x86_64`) | [Tentacle.exe](https://github.com/Neto25-creator/tentacle-agy/releases/download/v0.1.1/Tentacle.exe) | Execute diretamente. Se o SmartScreen aparecer, clique em **Mais informações → Executar assim mesmo**. |
 
 > **Requisito:** é necessário ter o **Antigravity** instalado no computador. No macOS, para a captura de tela registrar outras janelas, habilite **Tentacle** em *Ajustes do Sistema → Privacidade e Segurança → Gravação de Tela*.
 

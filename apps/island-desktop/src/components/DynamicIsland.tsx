@@ -1137,7 +1137,9 @@ export function DynamicIsland() {
           }
           if (e.button === 0 && !expanded && !introRunningRef.current) openAndFocus();
         }}
-        className={`island-surface relative z-10 ${expanded ? "is-expanded" : ""} pointer-events-auto overflow-hidden cursor-pointer select-none`}
+        className={`island-surface relative z-10 ${expanded ? "is-expanded" : ""} ${
+          island.status === "waiting_user" ? "ring-1 ring-amber-400/45" : ""
+        } pointer-events-auto overflow-hidden cursor-pointer select-none`}
       >
         <AnimatePresence mode="wait" initial={false}>
           {!expanded ? (
@@ -1169,6 +1171,10 @@ export function DynamicIsland() {
                   <span className="text-[11.5px] font-medium agy-text-muted tabular-nums">
                     {elapsed}
                   </span>
+                ) : island.status === "waiting_user" ? (
+                  <span className="text-[10px] font-semibold px-1.5 py-0.5 rounded-full bg-amber-400/20 text-amber-300 tracking-wide">
+                    Ação
+                  </span>
                 ) : (
                   <span className="text-[10.5px] agy-text-subtle font-medium tracking-wide">
                     AGY
@@ -1199,6 +1205,11 @@ export function DynamicIsland() {
                   {island.status === "running" && (
                     <span className="text-[11px] font-medium agy-badge px-2 py-0.5 rounded-full tabular-nums shrink-0">
                       {pillLabel} · {elapsed}
+                    </span>
+                  )}
+                  {island.status === "waiting_user" && (
+                    <span className="text-[11px] font-medium px-2 py-0.5 rounded-full bg-amber-400/18 text-amber-300 shrink-0">
+                      Aguardando você
                     </span>
                   )}
                 </div>

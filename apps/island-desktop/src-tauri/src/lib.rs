@@ -1015,6 +1015,10 @@ pub fn run() {
                             }
 
                             let has_api_state = api_conv.is_some();
+                            let api_waiting = api_conv
+                                .as_ref()
+                                .map(|c| antigravity_api::is_waiting_run_state(&c.run_state))
+                                .unwrap_or(false);
                             let api_running = api_conv
                                 .as_ref()
                                 .map(|c| c.run_state == "RUN_STATE_RUNNING")
@@ -1024,6 +1028,11 @@ pub fn run() {
                                 .as_ref()
                                 .map(|s| s.status.clone())
                                 .unwrap_or(AgentVisualState::Idle);
+                            let snap_waiting_explicit = snap
+                                .as_ref()
+                                .and_then(|s| s.active_tool.as_deref())
+                                .map(|t| t == "ask_question")
+                                .unwrap_or(false);
 
                             let new_title = api_conv
                                 .as_ref()
@@ -1058,14 +1067,17 @@ pub fn run() {
 
                             let in_dispatch_grace = now < guard.demo_until_ms
                                 && guard.island.status == AgentVisualState::Running;
-                            let (new_status, new_label) =
-                                if guard.island.status == AgentVisualState::WaitingUser
-                                    && (effective_running || snap_status == AgentVisualState::WaitingUser)
-                                {
-                                    (AgentVisualState::WaitingUser, "Aguardando você".to_string())
-                                } else if snap_status == AgentVisualState::WaitingUser {
-                                    (AgentVisualState::WaitingUser, "Aguardando você".to_string())
-                                } else if effective_running {
+                            let (new_status, new_label) = if api_waiting {
+                                (AgentVisualState::WaitingUser, "Aguardando você".to_string())
+                            } else if snap_status == AgentVisualState::WaitingUser
+                                && (effective_running || !has_api_state || snap_waiting_explicit)
+                            {
+                                (AgentVisualState::WaitingUser, "Aguardando você".to_string())
+                            } else if guard.island.status == AgentVisualState::WaitingUser
+                                && (effective_running || snap_status == AgentVisualState::WaitingUser)
+                            {
+                                (AgentVisualState::WaitingUser, "Aguardando você".to_string())
+                            } else if effective_running {
                                     // O Antigravity já refletiu a execução real: encerra a janela de graça inicial
                                     guard.demo_until_ms = 0;
                                     let lbl = if snap_status == AgentVisualState::Running {

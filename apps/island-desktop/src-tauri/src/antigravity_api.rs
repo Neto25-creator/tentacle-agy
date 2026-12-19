@@ -98,6 +98,38 @@ fn clean_project_id(raw: Option<&str>) -> Option<String> {
     }
 }
 
+pub fn is_waiting_run_state(run_state: &str) -> bool {
+    let upper = run_state.to_ascii_uppercase();
+    upper.contains("WAITING")
+        || upper.contains("APPROVAL")
+        || upper.contains("NEEDS_INPUT")
+        || upper.contains("AWAITING_USER")
+        || upper.contains("PAUSED")
+}
+
+fn tool_may_require_approval(tool_name: &str) -> bool {
+    let t = tool_name.to_ascii_lowercase();
+    t.contains("run_command")
+        || t.contains("terminal")
+        || t.contains("shell")
+        || t.contains("browser")
+        || t.contains("write_file")
+        || t.contains("edit_file")
+        || t.contains("delete")
+        || t.contains("mcp")
+        || t.contains("invoke_subagent")
+}
+
+fn tool_call_requests_feedback(val: &serde_json::Value) -> bool {
+    let Some(calls) = val.get("tool_calls").and_then(|v| v.as_array()) else {
+        return false;
+    };
+    calls.iter().any(|tc| {
+        let s = tc.to_string();
+        s.contains("\"RequestFeedback\":true") || s.contains("\"requestFeedback\":true")
+    })
+}
+
 fn non_empty_trimmed(opt: Option<&str>) -> Option<String> {
     opt.map(str::trim)
         .filter(|s| !s.is_empty())
@@ -997,6 +1029,7 @@ pub fn read_transcript_snapshot_by_id(conversation_id: &str) -> Option<LocalTran
     let mut activity_label = "Pronto".to_string();
     let mut active_tool: Option<String> = None;
     let mut decided_state = false;
+    let mut saw_tool_result_after_planner = false;
 
     let mut seen_files = HashSet::new();
     let mut generated_files = Vec::new();
@@ -1016,6 +1049,16 @@ pub fn read_transcript_snapshot_by_id(conversation_id: &str) -> Option<LocalTran
         }
 
         let entry_type = val.get("type").and_then(|v| v.as_str()).unwrap_or("");
+
+        if entry_type == "TOOL_RESULT"
+            || entry_type == "TOOL_RESPONSE"
+            || entry_type == "FUNCTION_RESPONSE"
+        {
+            if !decided_state {
+                saw_tool_result_after_planner = true;
+            }
+            continue;
+        }
 
         if entry_type == "PLANNER_RESPONSE" {
             let has_text = extract_text_from_json(&val)
@@ -1037,7 +1080,19 @@ pub fn read_transcript_snapshot_by_id(conversation_id: &str) -> Option<LocalTran
 
             if !decided_state {
                 if let Some(ref tool) = tool_name {
-                    if tool == "ask_question" {
+                    let pending_call = !saw_tool_result_after_planner;
+                    if pending_call
+                        && (tool == "ask_question" || tool_call_requests_feedback(&val))
+                    {
+                        status = AgentVisualState::WaitingUser;
+                        activity_label = "Aguardando você".to_string();
+                        active_tool = Some(tool.clone());
+                    } else if pending_call
+                        && tool_may_require_approval(tool)
+                        && age_ms >= 4_000
+                        && age_ms < 600_000
+                    {
+                        // Ferramenta pendente sem retorno há >= 4s: provável pedido de permissão/aprovação do usuário
                         status = AgentVisualState::WaitingUser;
                         activity_label = "Aguardando você".to_string();
                         active_tool = Some(tool.clone());
@@ -1517,5 +1572,26 @@ mod tests {
     fn scan_transcript_never_mixes_another_conversation_when_id_is_specified() {
         let missing = scan_transcript(Some("non-existent-conversation-id-99999999"));
         assert!(missing.is_none());
+    }
+
+    #[test]
+    fn waiting_user_helpers_detect_approval_and_feedback_states() {
+        assert!(is_waiting_run_state("RUN_STATE_WAITING_FOR_USER"));
+        assert!(is_waiting_run_state("RUN_STATE_PENDING_APPROVAL"));
+        assert!(!is_waiting_run_state("RUN_STATE_RUNNING"));
+        assert!(!is_waiting_run_state("RUN_STATE_IDLE"));
+
+        assert!(tool_may_require_approval("run_command"));
+        assert!(tool_may_require_approval("write_file"));
+        assert!(!tool_may_require_approval("read_file"));
+
+        let feedback_call = serde_json::json!({
+            "type": "PLANNER_RESPONSE",
+            "tool_calls": [{
+                "name": "write_file",
+                "args": { "ArtifactMetadata": { "RequestFeedback": true } }
+            }]
+        });
+        assert!(tool_call_requests_feedback(&feedback_call));
     }
 }
